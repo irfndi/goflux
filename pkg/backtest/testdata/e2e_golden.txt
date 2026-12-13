@@ -1,0 +1,44 @@
+# Hand-derived expectations for e2e_series.csv (closes: 100x5, 110, 120, 130,
+# 120, 110, 100, 110, 120, 130). Strategy: long when SMA(close,2) > SMA(close,4)
+# and flat, exit when SMA2 < SMA4 and open, warmup guard index >= 4.
+#   SMA2: idx5=105 > SMA4 idx5=102.5  -> enter idx5 @110+slippage1=111
+#   SMA2: idx9=115 < SMA4 idx9=120    -> exit  idx9 @110-slippage1=109
+#   SMA2: idx12=115 > SMA4 idx12=110  -> enter idx12 @120+1=121
+#   still open at end                 -> forced exit idx13 @130-1=129
+# Quantity 10. Trade profits: (109-111)*10=-20, (129-121)*10=80.
+# Commission 5 charged on each of the 4 fills (enter, exit, enter, final exit)
+# = 20, so final equity = 10000 -20 +80 -20 = 10040 and net profit = 40.
+initial_capital=10000
+position_size=10
+commission=5
+slippage=1
+candles=14
+first_close=100
+last_close=130
+total_trades=2
+winning_trades=1
+losing_trades=1
+trade1_entry_index=5
+trade1_entry_price=111
+trade1_exit_index=9
+trade1_exit_price=109
+trade1_quantity=10
+trade1_profit=-20
+trade1_profit_percent=-0.018018018018018018
+trade1_duration=4
+trade2_entry_index=12
+trade2_entry_price=121
+trade2_exit_index=13
+trade2_exit_price=129
+trade2_quantity=10
+trade2_profit=80
+trade2_profit_percent=0.06611570247933885
+trade2_duration=1
+gross_profit=80
+gross_loss=20
+total_profit=60
+net_profit=40
+final_equity=10040
+win_rate=0.5
+profit_factor=4
+average_trade=30
