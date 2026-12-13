@@ -53,6 +53,18 @@ func NewKellyCriterionSizer() PositionSizer {
 
 type kellyCriterionSizer struct{}
 
+// Precomputed constants: decimal.New is cheap, but these are evaluated on
+// every CalculateSize call in the sizers below.
+var (
+	kellyMaxFraction         = decimal.New(0.5)
+	volatilityRiskFraction   = decimal.New(0.01)
+	volatilityMaxFraction    = decimal.New(0.2)
+	riskBasedMaxFraction     = decimal.New(0.25)
+	canonicalVolatilitySizer = &volatilityBasedSizer{multiplier: decimal.New(2.0)}
+	canonicalRiskBasedSizer  = &riskBasedSizer{}
+	canonicalFixedFractional = &fixedFractionalSizer{fraction: decimal.New(0.02)}
+)
+
 func (kcs *kellyCriterionSizer) CalculateSize(config PositionSizingConfig) decimal.Decimal {
 	if config.WinRate.IsZero() {
 		return decimal.ZERO
@@ -76,8 +88,8 @@ func (kcs *kellyCriterionSizer) CalculateSize(config PositionSizingConfig) decim
 		return decimal.ZERO
 	}
 
-	if kellyFraction.GT(decimal.New(0.5)) {
-		kellyFraction = decimal.New(0.5)
+	if kellyFraction.GT(kellyMaxFraction) {
+		kellyFraction = kellyMaxFraction
 	}
 
 	return kellyFraction.Mul(config.Capital).Div(config.CurrentPrice)
@@ -107,7 +119,7 @@ func (vbs *volatilityBasedSizer) CalculateSize(config PositionSizingConfig) deci
 		return decimal.ZERO
 	}
 
-	riskAmount := config.Capital.Mul(decimal.New(0.01))
+	riskAmount := config.Capital.Mul(volatilityRiskFraction)
 	riskPerShare := config.CurrentPrice.Sub(stopLoss)
 
 	if riskPerShare.IsZero() || riskPerShare.IsNegative() {
@@ -116,7 +128,7 @@ func (vbs *volatilityBasedSizer) CalculateSize(config PositionSizingConfig) deci
 
 	size := riskAmount.Div(riskPerShare)
 
-	maxSize := config.Capital.Mul(decimal.New(0.2)).Div(config.CurrentPrice)
+	maxSize := config.Capital.Mul(volatilityMaxFraction).Div(config.CurrentPrice)
 	if size.GT(maxSize) {
 		size = maxSize
 	}
@@ -144,7 +156,7 @@ func (rbs *riskBasedSizer) CalculateSize(config PositionSizingConfig) decimal.De
 
 	size := riskAmount.Div(riskPerShare)
 
-	maxSize := config.Capital.Mul(decimal.New(0.25)).Div(config.CurrentPrice)
+	maxSize := config.Capital.Mul(riskBasedMaxFraction).Div(config.CurrentPrice)
 	if size.GT(maxSize) {
 		size = maxSize
 	}
@@ -159,22 +171,21 @@ func NewCanonicalSizer() PositionSizer {
 type canonicalSizer struct{}
 
 func (cs *canonicalSizer) CalculateSize(config PositionSizingConfig) decimal.Decimal {
+	// The sub-sizers are stateless, so shared package instances are safe
+	// and avoid allocating three sizers per call.
 	if !config.ATR.IsZero() && !config.Volatility.IsZero() {
-		sizer := NewVolatilityBasedSizer(2.0)
-		size := sizer.CalculateSize(config)
+		size := canonicalVolatilitySizer.CalculateSize(config)
 		if !size.IsZero() {
 			return size
 		}
 	}
 
 	if !config.RiskPerTrade.IsZero() {
-		sizer := NewRiskBasedSizer()
-		size := sizer.CalculateSize(config)
+		size := canonicalRiskBasedSizer.CalculateSize(config)
 		if !size.IsZero() {
 			return size
 		}
 	}
 
-	sizer := NewFixedFractionalSizer(0.02)
-	return sizer.CalculateSize(config)
+	return canonicalFixedFractional.CalculateSize(config)
 }

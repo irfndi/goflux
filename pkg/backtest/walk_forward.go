@@ -103,8 +103,14 @@ func (wfa *WalkForwardAnalyzer) Run(
 	n := ts.Length()
 	cfg := wfa.config
 
+	// Pre-size the windows slice to the exact number of iterations below.
+	windowCount := 0
+	if total := cfg.InSampleWindowSize + cfg.OutOfSampleWindowSize; n >= total {
+		windowCount = (n-total)/cfg.StepSize + 1
+	}
+
 	results := &WFAResult{
-		Windows: make([]WFWindowResult, 0),
+		Windows: make([]WFWindowResult, 0, windowCount),
 	}
 
 	// Roll windows forward
@@ -196,22 +202,33 @@ func (wfa *WalkForwardAnalyzer) computeAggregateMetrics(windows []WFWindowResult
 }
 
 // sliceTimeSeries creates a new TimeSeries containing candles [start, end).
-// Accesses Candles directly because the source series is not modified
-// concurrently during backtesting, avoiding per-iteration lock overhead.
+// It preserves AddCandle semantics exactly (nil candles skipped; candles
+// whose period starts before the last kept candle's period ends are
+// rejected) but avoids a write lock and slice growth per candle: the range
+// is captured under one read lock via CandleRange and filtered in place.
 func sliceTimeSeries(ts *series.TimeSeries, start, end int) *series.TimeSeries {
 	result := series.NewTimeSeries()
-	candles := ts.Candles
-	length := len(candles)
-	if start < 0 {
-		start = 0
+	candles := ts.CandleRange(start, end)
+	if candles == nil {
+		return result
 	}
-	if end > length {
-		end = length
-	}
-	for i := start; i < end; i++ {
-		if c := candles[i]; c != nil {
-			result.AddCandle(c)
+
+	kept := candles[:0]
+	var last *series.Candle
+	for _, c := range candles {
+		if c == nil {
+			continue
 		}
+		if last != nil && c.Period.Since(last.Period) < 0 {
+			continue
+		}
+		kept = append(kept, c)
+		last = c
 	}
+	// Clear the tail so dropped candle pointers are not retained.
+	for i := len(kept); i < len(candles); i++ {
+		candles[i] = nil
+	}
+	result.Candles = kept
 	return result
 }

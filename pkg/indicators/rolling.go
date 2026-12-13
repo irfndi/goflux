@@ -138,6 +138,15 @@ func (w *slidingWindow) popNewest() {
 	w.count--
 }
 
+// oldest returns the earliest buffered entry. Callers use it when a full
+// window is about to evict that entry (e.g. rolling weighted sums).
+func (w *slidingWindow) oldest() decimal.Decimal {
+	if w.count == 0 {
+		return decimal.ZERO
+	}
+	return w.buf[w.start]
+}
+
 // newest returns the most recently pushed entry.
 func (w *slidingWindow) newest() decimal.Decimal {
 	if w.count == 0 {

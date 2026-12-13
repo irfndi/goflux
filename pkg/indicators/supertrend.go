@@ -1,15 +1,23 @@
 package indicators
 
 import (
+	"sync"
+
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 )
 
+// superTrendIndicator fills its result/trend caches incrementally from
+// Calculate. cache, cacheTrend, finalUpper and finalLower are mutable state
+// reached from both Calculate and Trend, so mu guards all of it; the lock
+// is held across the fill and the subsequent read.
 type superTrendIndicator struct {
 	Indicator
 	series     *series.TimeSeries
 	atr        Indicator
 	multiplier decimal.Decimal
+
+	mu         sync.Mutex
 	cache      []decimal.Decimal
 	cacheTrend []int // 1 for UP, -1 for DOWN
 
@@ -34,6 +42,15 @@ func (st *superTrendIndicator) Calculate(index int) decimal.Decimal {
 		return decimal.ZERO
 	}
 
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	return st.calculateLocked(index)
+}
+
+// calculateLocked fills the caches up to index and returns the cached
+// value. Callers must hold st.mu (and have validated the index range).
+func (st *superTrendIndicator) calculateLocked(index int) decimal.Decimal {
 	if index < len(st.cache) {
 		return st.cache[index]
 	}
@@ -100,7 +117,14 @@ func (st *superTrendIndicator) Calculate(index int) decimal.Decimal {
 }
 
 func (st *superTrendIndicator) Trend(index int) int {
-	st.Calculate(index)
+	if st == nil || st.series == nil || index < 0 || index >= len(st.series.Candles) {
+		return 0
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	st.calculateLocked(index)
 	if index < 0 || index >= len(st.cacheTrend) {
 		return 0
 	}

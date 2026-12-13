@@ -29,7 +29,7 @@ func (m *MultiAssetBacktester) AddAsset(symbol string, s *series.TimeSeries) {
 // This is a simplified version where each asset is tested independently for now.
 // A true portfolio backtester would handle rebalancing and correlation.
 func (m *MultiAssetBacktester) Run(config BacktestConfig) map[string]BacktestResult {
-	results := make(map[string]BacktestResult)
+	results := make(map[string]BacktestResult, len(m.assets))
 
 	for symbol, s := range m.assets {
 		bt := NewBacktester(s, m.strategy)

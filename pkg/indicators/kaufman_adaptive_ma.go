@@ -140,6 +140,7 @@ func (d *demaIndicator) Calculate(index int) decimal.Decimal {
 }
 
 type emaAllIndicator struct {
+	mu          sync.Mutex
 	indicator   Indicator
 	window      int
 	alpha       decimal.Decimal
@@ -160,6 +161,14 @@ func (ema *emaAllIndicator) Calculate(index int) decimal.Decimal {
 		return decimal.ZERO
 	}
 
+	ema.mu.Lock()
+	defer ema.mu.Unlock()
+	return ema.calculateLocked(index)
+}
+
+// calculateLocked must be called with ema.mu held; it recurses into itself
+// rather than Calculate so the per-instance lock is not re-taken.
+func (ema *emaAllIndicator) calculateLocked(index int) decimal.Decimal {
 	if index >= len(ema.resultCache) {
 		expansion := make([]*decimal.Decimal, index+1-len(ema.resultCache))
 		ema.resultCache = append(ema.resultCache, expansion...)
@@ -192,7 +201,7 @@ func (ema *emaAllIndicator) Calculate(index int) decimal.Decimal {
 	}
 
 	todayVal := ema.indicator.Calculate(index).Mul(ema.alpha)
-	val := todayVal.Add(ema.Calculate(index - 1).Mul(decimal.ONE.Sub(ema.alpha)))
+	val := todayVal.Add(ema.calculateLocked(index - 1).Mul(decimal.ONE.Sub(ema.alpha)))
 	ema.resultCache[index] = &val
 	return val
 }

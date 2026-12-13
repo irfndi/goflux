@@ -204,6 +204,17 @@ func TestBackwardAccessMatchesSequentialReference(t *testing.T) {
 		{"CumulativeLosses", func() Indicator { return NewCumulativeLossesIndicator(closeInd, 14) }},
 		{"ChandelierLong", func() Indicator { return NewChandelierExitLong(ts, 22, 22, 3.0) }},
 		{"Ichimoku", func() Indicator { return NewIchimokuIndicator(ts) }},
+		{"ADX", func() Indicator { return NewADXIndicator(ts, 14) }},
+		{"UltimateOscillator", func() Indicator { return NewUltimateOscillatorIndicator(ts, 7, 14, 28) }},
+		{"MFI", func() Indicator { return NewMFIIndicator(ts, 14) }},
+		{"ChaikinMoneyFlow", func() Indicator { return NewChaikinMoneyFlowIndicator(ts, 20) }},
+		{"LinearRegression", func() Indicator { return NewLinearRegressionIndicator(closeInd, 20) }},
+		{"LinearRegressionSlope", func() Indicator { return NewLinearRegressionSlopeIndicator(closeInd, 20) }},
+		{"LinearRegressionStdErr", func() Indicator { return NewStandardErrorIndicator(closeInd, 20) }},
+		{"KeltnerUpper", func() Indicator { return NewKeltnerChannelUpperIndicator(ts, 20) }},
+		{"KeltnerLower", func() Indicator { return NewKeltnerChannelLowerIndicator(ts, 20) }},
+		{"SuperTrend", func() Indicator { return NewSuperTrendIndicator(ts, 10, 3.0) }},
+		{"ParabolicSAR", func() Indicator { return NewParabolicSARIndicator(ts) }},
 	}
 
 	rng := rand.New(rand.NewSource(11)) //nolint:gosec // deterministic test shuffle

@@ -83,121 +83,222 @@ func (pd *PatternDetector) Length() int {
 	return len(pd.series.Candles)
 }
 
+// candleAt fetches Candles[index] like GetCandle but without the bounds
+// check; callers must guarantee 0 <= index < Length().
+func (pd *PatternDetector) candleAt(index int) Candle {
+	candle := pd.series.Candles[index]
+	if candle == nil {
+		return Candle{}
+	}
+	return NewCandle(candle)
+}
+
 func (pd *PatternDetector) Detect(index int) Pattern {
 	if index < 0 || index >= pd.Length() {
 		return None
 	}
 
-	candle := pd.GetCandle(index)
+	// Fetch each needed candle exactly once and precompute its derived
+	// values once. A full-series scan calls Detect for every index, and
+	// the previous implementation re-fetched index-1 in both the three-
+	// and two-candle detectors and recomputed body/range/doji on the same
+	// candles in nearly every pattern predicate. All comparisons below
+	// use the same operands and operations as those predicates, in the
+	// same priority order, so detected patterns are unchanged.
+	current := makeFacts(pd.candleAt(index))
 
-	if p := pd.detectThreeCandlePattern(index, candle); p != None {
-		return p
+	if index >= 2 {
+		first := makeFacts(pd.candleAt(index - 2))
+		middle := makeFacts(pd.candleAt(index - 1))
+		if p := detectThreeCandlePattern(current, first, middle); p != None {
+			return p
+		}
+		if p := detectTwoCandlePattern(current, middle); p != None {
+			return p
+		}
+	} else if index == 1 {
+		prev := makeFacts(pd.candleAt(index - 1))
+		if p := detectTwoCandlePattern(current, prev); p != None {
+			return p
+		}
 	}
 
-	if p := pd.detectTwoCandlePattern(index, candle); p != None {
-		return p
-	}
-
-	if p := detectSingleCandlePattern(candle); p != None {
-		return p
-	}
-
-	return None
+	return detectSingleCandlePattern(current)
 }
 
-func detectSingleCandlePattern(c Candle) Pattern {
-	if c.isDoji() {
-		if c.isDragonflyDoji() {
+// candleFacts holds a candle plus the derived values the pattern predicates
+// repeatedly recomputed from it: body, range, shadows, doji-ness and
+// direction. Each value is computed with the exact expression the original
+// per-predicate helpers used.
+type candleFacts struct {
+	c       Candle
+	body    decimal.Decimal
+	rng     decimal.Decimal
+	upper   decimal.Decimal
+	lower   decimal.Decimal
+	doji    bool
+	bullish bool
+	bearish bool
+}
+
+func makeFacts(c Candle) candleFacts {
+	f := candleFacts{
+		c:       c,
+		body:    c.body(),
+		rng:     c.candleRange(),
+		upper:   c.upperShadow(),
+		lower:   c.lowerShadow(),
+		bullish: c.Close.GT(c.Open),
+		bearish: c.Close.LT(c.Open),
+	}
+	f.doji = !f.rng.IsZero() && f.body.Div(f.rng).LT(decimal.New(0.1))
+	return f
+}
+
+// isMarubozu mirrors the former Candle.isMarubozu using the precomputed
+// body, range and shadows.
+func (f candleFacts) isMarubozu() bool {
+	if f.rng.IsZero() {
+		return false
+	}
+	return f.body.Div(f.rng).GT(decimal.New(0.95)) &&
+		f.upper.LT(f.body.Mul(decimal.New(0.05))) &&
+		f.lower.LT(f.body.Mul(decimal.New(0.05)))
+}
+
+func detectSingleCandlePattern(c candleFacts) Pattern {
+	if c.doji {
+		if c.lower.GT(c.upper.Mul(decimal.New(2))) {
 			return DragonflyDoji
 		}
-		if c.isGravestoneDoji() {
+		if c.upper.GT(c.lower.Mul(decimal.New(2))) {
 			return GravestoneDoji
 		}
 		return Doji
 	}
-	if c.isHammer() {
+	if c.rng.IsZero() {
+		return None
+	}
+
+	// Shared ratios: Hammer, InvertedHammer, Marubozu and SpinningTop all
+	// divided the same body/shadows by the same range.
+	bodyRatio := c.body.Div(c.rng)
+	upperRatio := c.upper.Div(c.rng)
+	lowerRatio := c.lower.Div(c.rng)
+
+	if lowerRatio.GTE(decimal.New(0.5)) && upperRatio.LTE(decimal.New(0.2)) && bodyRatio.LTE(decimal.New(0.35)) &&
+		c.c.Open.Min(c.c.Close).GTE(c.c.Low.Add(c.rng.Mul(decimal.New(0.5)))) {
 		return Hammer
 	}
-	if c.isInvertedHammer() {
+	if upperRatio.GTE(decimal.New(0.55)) && lowerRatio.LTE(decimal.New(0.2)) && bodyRatio.LTE(decimal.New(0.35)) &&
+		c.c.Open.Max(c.c.Close).LTE(c.c.Low.Add(c.rng.Mul(decimal.New(0.5)))) {
 		return InvertedHammer
 	}
-	if c.isMarubozu() {
+	if bodyRatio.GT(decimal.New(0.95)) &&
+		c.upper.LT(c.body.Mul(decimal.New(0.05))) && c.lower.LT(c.body.Mul(decimal.New(0.05))) {
 		return Marubozu
 	}
-	if c.isSpinningTop() {
+	if bodyRatio.GT(decimal.New(0.1)) && bodyRatio.LT(decimal.New(0.3)) {
 		return SpinningTop
 	}
-	if c.isBullishBeltHold() {
+	// Long white candle, no lower shadow.
+	if c.bullish && c.lower.LT(c.rng.Mul(decimal.New(0.05))) && c.body.GT(c.rng.Mul(decimal.New(0.7))) {
 		return BullishBeltHold
 	}
-	if c.isBearishBeltHold() {
+	// Long black candle, no upper shadow.
+	if c.bearish && c.upper.LT(c.rng.Mul(decimal.New(0.05))) && c.body.GT(c.rng.Mul(decimal.New(0.7))) {
 		return BearishBeltHold
 	}
 	return None
 }
 
-func (pd *PatternDetector) detectTwoCandlePattern(index int, current Candle) Pattern {
-	if index < 1 {
-		return None
+func detectTwoCandlePattern(current, prev candleFacts) Pattern {
+	neitherDoji := !prev.doji && !current.doji
+
+	if neitherDoji && current.bullish {
+		prevMin := prev.c.Open.Min(prev.c.Close)
+		prevMax := prev.c.Open.Max(prev.c.Close)
+		if current.c.Open.LT(prevMin) && current.c.Close.GT(prevMax) {
+			return BullishEngulfing
+		}
+	}
+	if neitherDoji && current.bearish {
+		prevMin := prev.c.Open.Min(prev.c.Close)
+		prevMax := prev.c.Open.Max(prev.c.Close)
+		if current.c.Open.GT(prevMax) && current.c.Close.LT(prevMin) {
+			return BearishEngulfing
+		}
 	}
 
-	prev := pd.GetCandle(index - 1)
-	if current.isBullishEngulfing(prev) {
-		return BullishEngulfing
-	}
-	if current.isBearishEngulfing(prev) {
-		return BearishEngulfing
-	}
-	if current.isBullishHarami(prev) {
+	bodyAtMost30PctOfPrev := current.body.LT(prev.body.Mul(decimal.New(0.3)))
+	if neitherDoji && prev.bearish && current.bullish &&
+		current.c.Open.GT(prev.c.Close) && current.c.Close.LT(prev.c.Open) && bodyAtMost30PctOfPrev {
 		return BullishHarami
 	}
-	if current.isBearishHarami(prev) {
+	if neitherDoji && prev.bullish && current.bearish &&
+		current.c.Open.LT(prev.c.Close) && current.c.Close.GT(prev.c.Open) && bodyAtMost30PctOfPrev {
 		return BearishHarami
 	}
-	if current.isPiercingLine(prev) {
+
+	// Midpoint of the previous body, shared by PiercingLine and
+	// DarkCloudCover (both computed this identical expression before).
+	midpoint := prev.c.Open.Add(prev.c.Close).Div(decimal.New(2))
+	if neitherDoji && prev.bearish && current.bullish &&
+		current.c.Open.LT(prev.c.Low) && current.c.Close.GT(midpoint) && current.c.Close.LT(prev.c.Open) {
 		return PiercingLine
 	}
-	if current.isDarkCloudCover(prev) {
+	if neitherDoji && prev.bullish && current.bearish &&
+		current.c.Open.GT(prev.c.High) && current.c.Close.LT(midpoint) && current.c.Close.LT(prev.c.Open) {
 		return DarkCloudCover
 	}
-	if current.isBullishHaramiCross(prev) {
+
+	if current.doji && prev.bearish && current.c.Open.GT(prev.c.Close) && current.c.Open.LT(prev.c.Open) {
 		return BullishHaramiCross
 	}
-	if current.isBearishHaramiCross(prev) {
+	if current.doji && prev.bullish && current.c.Open.LT(prev.c.Close) && current.c.Open.GT(prev.c.Open) {
 		return BearishHaramiCross
 	}
-	if current.isBullishKicking(prev) {
-		return BullishKicking
+
+	if prev.isMarubozu() && current.isMarubozu() {
+		if prev.bearish && current.bullish && current.c.Open.GT(prev.c.Open) {
+			return BullishKicking
+		}
+		if prev.bullish && current.bearish && current.c.Open.LT(prev.c.Open) {
+			return BearishKicking
+		}
 	}
-	if current.isBearishKicking(prev) {
-		return BearishKicking
-	}
-	if current.isTweezerBottom(prev) {
+
+	if current.c.Low.EQ(prev.c.Low) && current.rng.GT(decimal.ZERO) {
 		return TweezerBottom
 	}
-	if current.isTweezerTop(prev) {
+	if current.c.High.EQ(prev.c.High) && current.rng.GT(decimal.ZERO) {
 		return TweezerTop
 	}
 	return None
 }
 
-func (pd *PatternDetector) detectThreeCandlePattern(index int, current Candle) Pattern {
-	if index < 2 {
-		return None
-	}
+func detectThreeCandlePattern(current, first, middle candleFacts) Pattern {
+	// Shared by MorningStar and EveningStar.
+	middleSmall := middle.body.LT(first.body.Mul(decimal.New(0.3)))
+	middleInGap := middle.c.High.LT(first.c.Low) || middle.c.Low.GT(first.c.High)
 
-	first := pd.GetCandle(index - 2)
-	middle := pd.GetCandle(index - 1)
-	if current.isMorningStar(first, middle) {
+	if !first.doji && !middle.doji && !current.doji &&
+		first.bearish && middleSmall && current.bullish && middleInGap &&
+		current.c.Open.GT(first.c.Close) && current.c.Close.GT(middle.c.High) {
 		return MorningStar
 	}
-	if current.isEveningStar(first, middle) {
+	if !first.doji && !middle.doji && !current.doji &&
+		first.bullish && middleSmall && current.bearish && middleInGap &&
+		current.c.Open.LT(first.c.Close) && current.c.Close.LT(middle.c.Low) {
 		return EveningStar
 	}
-	if current.isBullishAbandonedBaby(first, middle) {
+
+	if middle.doji && first.bearish && current.bullish &&
+		middle.c.High.LT(first.c.Low) && current.c.Low.GT(middle.c.High) {
 		return BullishAbandonedBaby
 	}
-	if current.isBearishAbandonedBaby(first, middle) {
+	if middle.doji && first.bullish && current.bearish &&
+		middle.c.Low.GT(first.c.High) && current.c.High.LT(middle.c.Low) {
 		return BearishAbandonedBaby
 	}
 	return None
@@ -217,323 +318,6 @@ func (c Candle) lowerShadow() decimal.Decimal {
 
 func (c Candle) candleRange() decimal.Decimal {
 	return c.High.Sub(c.Low)
-}
-
-func (c Candle) isDoji() bool {
-	body := c.body()
-	rangeVal := c.candleRange()
-	if rangeVal.IsZero() {
-		return false
-	}
-	return body.Div(rangeVal).LT(decimal.New(0.1))
-}
-
-func (c Candle) isDragonflyDoji() bool {
-	if !c.isDoji() {
-		return false
-	}
-	upper := c.upperShadow()
-	lower := c.lowerShadow()
-	return lower.GT(upper.Mul(decimal.New(2)))
-}
-
-func (c Candle) isGravestoneDoji() bool {
-	if !c.isDoji() {
-		return false
-	}
-	upper := c.upperShadow()
-	lower := c.lowerShadow()
-	return upper.GT(lower.Mul(decimal.New(2)))
-}
-
-func (c Candle) isHammer() bool {
-	body := c.body()
-	upper := c.upperShadow()
-	lower := c.lowerShadow()
-	rangeVal := c.candleRange()
-
-	if rangeVal.IsZero() {
-		return false
-	}
-
-	bodyRatio := body.Div(rangeVal)
-	upperRatio := upper.Div(rangeVal)
-	lowerRatio := lower.Div(rangeVal)
-	bodyNearHigh := c.Open.Min(c.Close).GTE(c.Low.Add(rangeVal.Mul(decimal.New(0.5))))
-
-	return lowerRatio.GTE(decimal.New(0.5)) &&
-		upperRatio.LTE(decimal.New(0.2)) &&
-		bodyRatio.LTE(decimal.New(0.35)) &&
-		bodyNearHigh
-}
-
-func (c Candle) isInvertedHammer() bool {
-	body := c.body()
-	lower := c.lowerShadow()
-	upper := c.upperShadow()
-	rangeVal := c.candleRange()
-
-	if rangeVal.IsZero() {
-		return false
-	}
-
-	bodyRatio := body.Div(rangeVal)
-	upperRatio := upper.Div(rangeVal)
-	lowerRatio := lower.Div(rangeVal)
-	bodyNearLow := c.Open.Max(c.Close).LTE(c.Low.Add(rangeVal.Mul(decimal.New(0.5))))
-
-	return upperRatio.GTE(decimal.New(0.55)) &&
-		lowerRatio.LTE(decimal.New(0.2)) &&
-		bodyRatio.LTE(decimal.New(0.35)) &&
-		bodyNearLow
-}
-
-func (c Candle) isSpinningTop() bool {
-	body := c.body()
-	rangeVal := c.candleRange()
-	if rangeVal.IsZero() {
-		return false
-	}
-	bodyRatio := body.Div(rangeVal)
-	return bodyRatio.GT(decimal.New(0.1)) && bodyRatio.LT(decimal.New(0.3))
-}
-
-func (c Candle) isMarubozu() bool {
-	body := c.body()
-	rangeVal := c.candleRange()
-	if rangeVal.IsZero() {
-		return false
-	}
-	bodyRatio := body.Div(rangeVal)
-	upper := c.upperShadow()
-	lower := c.lowerShadow()
-	return bodyRatio.GT(decimal.New(0.95)) && upper.LT(body.Mul(decimal.New(0.05))) && lower.LT(body.Mul(decimal.New(0.05)))
-}
-
-func (c Candle) isBullishBeltHold() bool {
-	body := c.body()
-	rangeVal := c.candleRange()
-	if rangeVal.IsZero() {
-		return false
-	}
-	// Long white candle, no lower shadow
-	return c.Close.GT(c.Open) &&
-		c.lowerShadow().LT(rangeVal.Mul(decimal.New(0.05))) &&
-		body.GT(rangeVal.Mul(decimal.New(0.7)))
-}
-
-func (c Candle) isBearishBeltHold() bool {
-	body := c.body()
-	rangeVal := c.candleRange()
-	if rangeVal.IsZero() {
-		return false
-	}
-	// Long black candle, no upper shadow
-	return c.Close.LT(c.Open) &&
-		c.upperShadow().LT(rangeVal.Mul(decimal.New(0.05))) &&
-		body.GT(rangeVal.Mul(decimal.New(0.7)))
-}
-
-func (c Candle) isBullishEngulfing(prev Candle) bool {
-	if prev.isDoji() || c.isDoji() {
-		return false
-	}
-
-	currentBullish := c.Close.GT(c.Open)
-	if !currentBullish {
-		return false
-	}
-
-	prevMin := prev.Open.Min(prev.Close)
-	prevMax := prev.Open.Max(prev.Close)
-	return c.Open.LT(prevMin) && c.Close.GT(prevMax)
-}
-
-func (c Candle) isBearishEngulfing(prev Candle) bool {
-	if prev.isDoji() || c.isDoji() {
-		return false
-	}
-
-	currentBearish := c.Close.LT(c.Open)
-	if !currentBearish {
-		return false
-	}
-
-	prevMin := prev.Open.Min(prev.Close)
-	prevMax := prev.Open.Max(prev.Close)
-	return c.Open.GT(prevMax) && c.Close.LT(prevMin)
-}
-
-func (c Candle) isBullishHarami(prev Candle) bool {
-	if prev.isDoji() || c.isDoji() {
-		return false
-	}
-
-	prevBearish := prev.Close.LT(prev.Open)
-	currentBullish := c.Close.GT(c.Open)
-
-	if !prevBearish || !currentBullish {
-		return false
-	}
-
-	return c.Open.GT(prev.Close) && c.Close.LT(prev.Open) && c.body().LT(prev.body().Mul(decimal.New(0.3)))
-}
-
-func (c Candle) isBearishHarami(prev Candle) bool {
-	if prev.isDoji() || c.isDoji() {
-		return false
-	}
-
-	prevBullish := prev.Close.GT(prev.Open)
-	currentBearish := c.Close.LT(c.Open)
-
-	if !prevBullish || !currentBearish {
-		return false
-	}
-
-	return c.Open.LT(prev.Close) && c.Close.GT(prev.Open) && c.body().LT(prev.body().Mul(decimal.New(0.3)))
-}
-
-func (c Candle) isTweezerTop(prev Candle) bool {
-	return c.High.EQ(prev.High) && c.candleRange().GT(decimal.ZERO)
-}
-
-func (c Candle) isTweezerBottom(prev Candle) bool {
-	return c.Low.EQ(prev.Low) && c.candleRange().GT(decimal.ZERO)
-}
-
-func (c Candle) isBearishKicking(prev Candle) bool {
-	return prev.isMarubozu() && prev.Close.GT(prev.Open) &&
-		c.isMarubozu() && c.Close.LT(c.Open) &&
-		c.Open.LT(prev.Open)
-}
-
-func (c Candle) isBullishKicking(prev Candle) bool {
-	return prev.isMarubozu() && prev.Close.LT(prev.Open) &&
-		c.isMarubozu() && c.Close.GT(c.Open) &&
-		c.Open.GT(prev.Open)
-}
-
-func (c Candle) isBearishHaramiCross(prev Candle) bool {
-	if !c.isDoji() {
-		return false
-	}
-
-	prevBullish := prev.Close.GT(prev.Open)
-	if !prevBullish {
-		return false
-	}
-
-	return c.Open.LT(prev.Close) && c.Open.GT(prev.Open)
-}
-
-func (c Candle) isBullishHaramiCross(prev Candle) bool {
-	if !c.isDoji() {
-		return false
-	}
-
-	prevBearish := prev.Close.LT(prev.Open)
-	if !prevBearish {
-		return false
-	}
-
-	return c.Open.GT(prev.Close) && c.Open.LT(prev.Open)
-}
-
-func (c Candle) isBearishAbandonedBaby(first, middle Candle) bool {
-	if !middle.isDoji() {
-		return false
-	}
-	firstBullish := first.Close.GT(first.Open)
-	currentBearish := c.Close.LT(c.Open)
-
-	gapUp := middle.Low.GT(first.High)
-	gapDown := c.High.LT(middle.Low)
-
-	return firstBullish && currentBearish && gapUp && gapDown
-}
-
-func (c Candle) isBullishAbandonedBaby(first, middle Candle) bool {
-	if !middle.isDoji() {
-		return false
-	}
-	firstBearish := first.Close.LT(first.Open)
-	currentBullish := c.Close.GT(c.Open)
-
-	gapDown := middle.High.LT(first.Low)
-	gapUp := c.Low.GT(middle.High)
-
-	return firstBearish && currentBullish && gapDown && gapUp
-}
-
-func (c Candle) isMorningStar(first, middle Candle) bool {
-	if first.isDoji() || middle.isDoji() || c.isDoji() {
-		return false
-	}
-
-	firstBearish := first.Close.LT(first.Open)
-	middleSmall := middle.body().LT(first.body().Mul(decimal.New(0.3)))
-	currentBullish := c.Close.GT(c.Open)
-
-	middleInGap := middle.High.LT(first.Low) || middle.Low.GT(first.High)
-	currentInGap := c.Open.GT(first.Close) && c.Close.GT(middle.High)
-
-	return firstBearish && middleSmall && currentBullish && middleInGap && currentInGap
-}
-
-func (c Candle) isEveningStar(first, middle Candle) bool {
-	if first.isDoji() || middle.isDoji() || c.isDoji() {
-		return false
-	}
-
-	firstBullish := first.Close.GT(first.Open)
-	middleSmall := middle.body().LT(first.body().Mul(decimal.New(0.3)))
-	currentBearish := c.Close.LT(c.Open)
-
-	middleInGap := middle.High.LT(first.Low) || middle.Low.GT(first.High)
-	currentInGap := c.Open.LT(first.Close) && c.Close.LT(middle.Low)
-
-	return firstBullish && middleSmall && currentBearish && middleInGap && currentInGap
-}
-
-func (c Candle) isPiercingLine(prev Candle) bool {
-	if prev.isDoji() || c.isDoji() {
-		return false
-	}
-
-	prevBearish := prev.Close.LT(prev.Open)
-	currentBullish := c.Close.GT(c.Open)
-
-	if !prevBearish || !currentBullish {
-		return false
-	}
-
-	openBelow := c.Open.LT(prev.Low)
-	midpoint := prev.Open.Add(prev.Close).Div(decimal.New(2))
-	closesAboveMidpoint := c.Close.GT(midpoint)
-	closesBelowOpen := c.Close.LT(prev.Open)
-
-	return openBelow && closesAboveMidpoint && closesBelowOpen
-}
-
-func (c Candle) isDarkCloudCover(prev Candle) bool {
-	if prev.isDoji() || c.isDoji() {
-		return false
-	}
-
-	prevBullish := prev.Close.GT(prev.Open)
-	currentBearish := c.Close.LT(c.Open)
-
-	if !prevBullish || !currentBearish {
-		return false
-	}
-
-	openAbove := c.Open.GT(prev.High)
-	midpoint := prev.Open.Add(prev.Close).Div(decimal.New(2))
-	closesBelowMidpoint := c.Close.LT(midpoint)
-	closesBelowPrevOpen := c.Close.LT(prev.Open)
-
-	return openAbove && closesBelowMidpoint && closesBelowPrevOpen
 }
 
 var patternNames = map[Pattern]string{

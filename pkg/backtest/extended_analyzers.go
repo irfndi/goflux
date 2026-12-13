@@ -161,14 +161,35 @@ func (sqna *SystemQualityNumberAnalyzer) Analyze(trades []metrics.Trade, equityC
 		return decimal.ZERO
 	}
 
-	expectancyAnalyzer := &ExpectancyAnalyzer{}
-	expectancy := expectancyAnalyzer.Analyze(trades, equityCurve).(decimal.Decimal)
-
+	// Fuse the expectancy and average-trade passes into one loop. The
+	// per-accumulator addition order is unchanged, so the result is
+	// identical to calling ExpectancyAnalyzer separately.
+	totalTrades := decimal.New(float64(len(trades)))
+	winningTrades := 0
+	totalWinPct := decimal.ZERO
+	totalLossPct := decimal.ZERO
 	avgTrade := decimal.ZERO
 	for _, trade := range trades {
+		if trade.IsWin {
+			winningTrades++
+			totalWinPct = totalWinPct.Add(trade.ProfitPct)
+		} else {
+			totalLossPct = totalLossPct.Add(trade.ProfitPct.Abs())
+		}
 		avgTrade = avgTrade.Add(trade.Profit)
 	}
-	avgTrade = avgTrade.Div(decimal.New(float64(len(trades))))
+
+	expectancy := decimal.ZERO
+	if winningTrades > 0 {
+		winRate := decimal.New(float64(winningTrades)).Div(totalTrades)
+		avgWinPct := totalWinPct.Div(decimal.New(float64(winningTrades)))
+		avgLossPct := decimal.ZERO
+		if len(trades)-winningTrades > 0 {
+			avgLossPct = totalLossPct.Div(decimal.New(float64(len(trades) - winningTrades)))
+		}
+		expectancy = winRate.Mul(avgWinPct).Sub(decimal.ONE.Sub(winRate).Mul(avgLossPct))
+	}
+	avgTrade = avgTrade.Div(totalTrades)
 
 	stdDev := decimal.ZERO
 	for _, trade := range trades {

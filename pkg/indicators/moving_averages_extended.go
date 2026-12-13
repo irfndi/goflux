@@ -388,7 +388,7 @@ type vidyaIndicator struct {
 	alpha     decimal.Decimal
 	cmo       Indicator
 	cache     []decimal.Decimal
-	cacheMu   sync.RWMutex
+	mu        sync.Mutex
 }
 
 // NewVIDYAIndicator returns a new Variable Index Dynamic Average.
@@ -431,25 +431,20 @@ func (vidya *vidyaIndicator) Calculate(index int) decimal.Decimal {
 		return decimal.ZERO
 	}
 
-	vidya.cacheMu.RLock()
-	if index < len(vidya.cache) {
-		val := vidya.cache[index]
-		vidya.cacheMu.RUnlock()
-		return val
-	}
-	currLen := len(vidya.cache)
-	var prev decimal.Decimal
-	if currLen > 0 {
-		prev = vidya.cache[currLen-1]
-	}
-	vidya.cacheMu.RUnlock()
+	vidya.mu.Lock()
+	defer vidya.mu.Unlock()
 
-	// Compute new values locally without holding the lock
-	localNew := make([]decimal.Decimal, 0, index-currLen+1)
-	start := currLen
-	if start == 0 {
+	if index < len(vidya.cache) {
+		return vidya.cache[index]
+	}
+
+	var prev decimal.Decimal
+	start := len(vidya.cache)
+	if start > 0 {
+		prev = vidya.cache[start-1]
+	} else {
 		firstVal := vidya.indicator.Calculate(0)
-		localNew = append(localNew, firstVal)
+		vidya.cache = append(vidya.cache, firstVal)
 		prev = firstVal
 		start = 1
 	}
@@ -457,7 +452,7 @@ func (vidya *vidyaIndicator) Calculate(index int) decimal.Decimal {
 	for i := start; i <= index; i++ {
 		if i < vidya.window {
 			val := vidya.indicator.Calculate(i)
-			localNew = append(localNew, val)
+			vidya.cache = append(vidya.cache, val)
 			prev = val
 			continue
 		}
@@ -466,21 +461,8 @@ func (vidya *vidyaIndicator) Calculate(index int) decimal.Decimal {
 		ak := vidya.alpha.Mul(k)
 		val := vidya.indicator.Calculate(i)
 		nextVal := ak.Mul(val).Add(decimal.ONE.Sub(ak).Mul(prev))
-		localNew = append(localNew, nextVal)
+		vidya.cache = append(vidya.cache, nextVal)
 		prev = nextVal
-	}
-
-	// Acquire write lock only to update the cache
-	vidya.cacheMu.Lock()
-	defer vidya.cacheMu.Unlock()
-
-	if index < len(vidya.cache) {
-		return vidya.cache[index]
-	}
-
-	alreadyComputed := len(vidya.cache) - currLen
-	if alreadyComputed < len(localNew) {
-		vidya.cache = append(vidya.cache, localNew[alreadyComputed:]...)
 	}
 
 	return vidya.cache[index]

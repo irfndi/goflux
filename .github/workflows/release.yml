@@ -14,33 +14,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # Exact patch pin, matching LATEST_GO_VERSION in ci.yml.
-          go-version: '1.26.6'
+          go-version: '1.27.5'
           cache: true
 
       - name: Run tests with count/runtime report
         run: ./scripts/test-report.sh
 
       # Tool versions pinned; keep in sync with Makefile and ci.yml
-      # (GOLANGCI_LINT_VERSION). Paired with Go 1.26.6 above.
+      # (GOLANGCI_LINT_VERSION). Paired with Go 1.27.5 above.
       - name: Install quality tools
         run: |
-          go install golang.org/x/tools/cmd/goimports@v0.35.0
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+          go install golang.org/x/tools/cmd/goimports@v0.54.0
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Run quality checks
         run: make check
 
       - name: Create Release
-        uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v2
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           generate_release_notes: true
           draft: false

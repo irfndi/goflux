@@ -159,6 +159,12 @@ func (d Decimal) Div(d2 Decimal) Decimal {
 			return ZERO
 		}
 		r := d.f / d2.f
+		if math.IsNaN(r) {
+			// Only ±Inf/±Inf reaches here (0/0 returns ZERO above).
+			// big.Float.Quo panics on it; a NaN Decimal would silently
+			// corrupt Cmp/Sign/EQ, so preserve the panic instead.
+			panic("division of zero by zero or infinity by infinity")
+		}
 		if math.IsInf(r, 0) && !math.IsInf(d.f, 0) && !math.IsInf(d2.f, 0) {
 			return bigResult(new(big.Float).SetPrec(256).Quo(d.bigFloat(), d2.bigFloat()))
 		}
@@ -366,10 +372,27 @@ func (d Decimal) IsPositive() bool {
 	return d.Sign() > 0
 }
 
+// isInf reports whether d is ±Inf in its actual representation. The cached
+// float64 of a huge finite big-path value (e.g. 1e999) is +Inf, but the
+// value itself is finite, so the representation must be consulted.
+func (d Decimal) isInf() bool {
+	if d.val != nil {
+		return d.val.IsInf()
+	}
+	return math.IsInf(d.f, 0)
+}
+
 // Round returns d rounded to the nearest integer, with ties rounding away from zero
 func (d Decimal) Round() Decimal {
+	if d.isInf() {
+		return d
+	}
 	if d.val == nil {
-		return fastDecimal(math.Round(d.f))
+		r := math.Round(d.f)
+		if r == 0 {
+			return ZERO // avoid -0 (big.Int results are always +0)
+		}
+		return fastDecimal(r)
 	}
 	if d.IsZero() {
 		return d
@@ -391,8 +414,15 @@ func (d Decimal) Round() Decimal {
 
 // Floor returns the greatest integer value less than or equal to d
 func (d Decimal) Floor() Decimal {
+	if d.isInf() {
+		return d
+	}
 	if d.val == nil {
-		return fastDecimal(math.Floor(d.f))
+		r := math.Floor(d.f)
+		if r == 0 {
+			return ZERO // avoid -0 (big.Int results are always +0)
+		}
+		return fastDecimal(r)
 	}
 	z := new(big.Int)
 	d.val.Int(z)
@@ -406,8 +436,15 @@ func (d Decimal) Floor() Decimal {
 
 // Ceil returns the least integer value greater than or equal to d
 func (d Decimal) Ceil() Decimal {
+	if d.isInf() {
+		return d
+	}
 	if d.val == nil {
-		return fastDecimal(math.Ceil(d.f))
+		r := math.Ceil(d.f)
+		if r == 0 {
+			return ZERO // avoid -0 (big.Int results are always +0)
+		}
+		return fastDecimal(r)
 	}
 	z := new(big.Int)
 	d.val.Int(z)
@@ -421,8 +458,15 @@ func (d Decimal) Ceil() Decimal {
 
 // Truncate returns the integer part of d, dropping any fractional part
 func (d Decimal) Truncate() Decimal {
+	if d.isInf() {
+		return d
+	}
 	if d.val == nil {
-		return fastDecimal(math.Trunc(d.f))
+		r := math.Trunc(d.f)
+		if r == 0 {
+			return ZERO // avoid -0 (big.Int results are always +0)
+		}
+		return fastDecimal(r)
 	}
 	z := new(big.Int)
 	d.val.Int(z)
@@ -431,6 +475,9 @@ func (d Decimal) Truncate() Decimal {
 
 // Frac returns the fractional part of d
 func (d Decimal) Frac() Decimal {
+	if d.isInf() {
+		return d
+	}
 	if d.val == nil {
 		return fastDecimal(d.f - math.Trunc(d.f))
 	}
@@ -497,10 +544,9 @@ func fastStringEligible(s string, f float64) bool {
 	}
 	// big.ParseFloat rejects underscores and hex notation that
 	// strconv.ParseFloat accepts; keep those on the big path so that
-	// error behavior is unchanged.
-	if strings.ContainsAny(s, "_xX") {
-		return false
-	}
+	// error behavior is unchanged. decimalShape rejects them (any
+	// non-digit other than '.', 'e'/'E', or a leading sign), as does its
+	// exponent parse for trailing garbage.
 	sigDigits, exp10, ok := decimalShape(s)
 	if !ok {
 		return false
@@ -522,48 +568,40 @@ func decimalShape(s string) (sigDigits int, exp10 int, ok bool) {
 	firstSigPos := -1 // position within the digit sequence (dot excluded)
 	pos := 0
 	lastSigPos := -1
+	digitsBefore := 0 // digits before '.' (or before 'e' when there is no dot)
+	seenDot := false
+	expIndex := -1
+mantissa:
 	for ; i < len(s); i++ {
 		c := s[i]
-		if c == '.' {
-			continue
-		}
-		if c == 'e' || c == 'E' {
-			break
-		}
-		if c < '0' || c > '9' {
-			return 0, 0, false
-		}
-		if c != '0' {
-			if firstSigPos < 0 {
-				firstSigPos = pos
+		switch {
+		case c == '.':
+			seenDot = true
+		case c == 'e' || c == 'E':
+			expIndex = i
+			break mantissa
+		case c >= '0' && c <= '9':
+			if !seenDot {
+				digitsBefore++
 			}
-			lastSigPos = pos
-		}
-		pos++
-	}
-	digitsBefore := 0
-	for j := 0; j < len(s); j++ {
-		c := s[j]
-		if c == '.' {
-			break
-		}
-		if c == 'e' || c == 'E' {
-			break
-		}
-		if c >= '0' && c <= '9' {
-			digitsBefore++
+			if c != '0' {
+				if firstSigPos < 0 {
+					firstSigPos = pos
+				}
+				lastSigPos = pos
+			}
+			pos++
+		default:
+			return 0, 0, false
 		}
 	}
 	exp := 0
-	for j := 0; j < len(s); j++ {
-		if s[j] == 'e' || s[j] == 'E' {
-			v, err := strconv.Atoi(s[j+1:])
-			if err != nil {
-				return 0, 0, false
-			}
-			exp = v
-			break
+	if expIndex >= 0 {
+		v, err := strconv.Atoi(s[expIndex+1:])
+		if err != nil {
+			return 0, 0, false
 		}
+		exp = v
 	}
 	if firstSigPos < 0 {
 		return 0, 0, true

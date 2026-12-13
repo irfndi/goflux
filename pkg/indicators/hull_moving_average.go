@@ -2,6 +2,7 @@ package indicators
 
 import (
 	"math"
+	"sync"
 
 	"github.com/irfndi/goflux/pkg/decimal"
 )
@@ -12,6 +13,7 @@ type hmaIndicator struct {
 	wmaHalf     Indicator
 	wmaFull     Indicator
 	rawHMACache []decimal.Decimal
+	mu          sync.Mutex
 }
 
 // NewHMAIndicator returns a Hull Moving Average indicator.
@@ -38,6 +40,9 @@ func (h *hmaIndicator) Calculate(index int) decimal.Decimal {
 		return decimal.ZERO
 	}
 
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.fillRawHMACache(index)
 
 	sqrtWindow := int(math.Sqrt(float64(h.window)))
@@ -62,6 +67,7 @@ func (h *hmaIndicator) Calculate(index int) decimal.Decimal {
 	return numerator.Div(denominator)
 }
 
+// fillRawHMACache must be called with h.mu held.
 func (h *hmaIndicator) fillRawHMACache(index int) {
 	wmaHalf := h.wmaHalf
 	wmaFull := h.wmaFull

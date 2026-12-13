@@ -87,7 +87,10 @@ func (a *DrawdownAnalyzer) Analyze(trades []metrics.Trade, equityCurve []metrics
 	peak := decimal.ZERO
 	for _, point := range equityCurve {
 		if point.Equity.GT(peak) {
+			// New peak: drawdown is 0 and cannot beat the current max
+			// (which starts at ZERO), so skip the subtraction result.
 			peak = point.Equity
+			continue
 		}
 
 		drawdown := peak.Sub(point.Equity)
@@ -110,6 +113,9 @@ func (a *EquityCurveAnalyzer) Name() string { return "EquityCurve" }
 func (a *EquityCurveAnalyzer) Analyze(trades []metrics.Trade, equityCurve []metrics.EquityPoint) interface{} {
 	return equityCurve
 }
+
+// sqrt252 is the (constant) annualization factor used by SharpeRatioAnalyzer.
+var sqrt252 = decimal.New(252.0).Sqrt()
 
 // SharpeRatioAnalyzer calculates the Sharpe Ratio.
 type SharpeRatioAnalyzer struct {
@@ -146,8 +152,7 @@ func (a *SharpeRatioAnalyzer) Analyze(trades []metrics.Trade, equityCurve []metr
 	excessReturn := mean.Sub(a.RiskFreeRate.Div(decimal.New(365.0)))
 	// Simple annualization assuming daily trades for now
 	// In a real system, we'd need timestamps to be more accurate
-	annualizationFactor := decimal.New(252.0).Sqrt()
-	sharpe := excessReturn.Div(stdDev).Mul(annualizationFactor)
+	sharpe := excessReturn.Div(stdDev).Mul(sqrt252)
 
 	return sharpe
 }

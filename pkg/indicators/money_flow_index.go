@@ -1,10 +1,16 @@
 package indicators
 
 import (
+	"sync"
+
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 )
 
+// mfiIndicator maintains rolling positive/negative money-flow sums over the
+// window, so sequential scans cost O(1) amortized time per bar instead of
+// O(window). Backward-by-one steps use pushFront; any other jump reloads
+// the window directly.
 type mfiIndicator struct {
 	Indicator
 	series *series.TimeSeries
@@ -13,6 +19,13 @@ type mfiIndicator struct {
 	close  Indicator
 	volume Indicator
 	window int
+
+	mu        sync.Mutex
+	winPos    *slidingWindow
+	winNeg    *slidingWindow
+	lastIndex int
+	has       bool
+	lastValue decimal.Decimal
 }
 
 func NewMFIIndicator(s *series.TimeSeries, window int) Indicator {
@@ -26,31 +39,77 @@ func NewMFIIndicator(s *series.TimeSeries, window int) Indicator {
 	}
 }
 
+// flowsAt returns the (positive, negative) money flow attributed to idx.
+func (mfi *mfiIndicator) flowsAt(idx int) (positive, negative decimal.Decimal) {
+	typicalPrice := mfi.calculateTypicalPrice(idx)
+	prevTypicalPrice := mfi.calculateTypicalPrice(idx - 1)
+	volume := mfi.volume.Calculate(idx)
+
+	rawMoneyFlow := typicalPrice.Mul(volume)
+
+	if typicalPrice.GT(prevTypicalPrice) {
+		positive = rawMoneyFlow
+	} else if typicalPrice.LT(prevTypicalPrice) {
+		negative = rawMoneyFlow
+	}
+	return positive, negative
+}
+
+func (mfi *mfiIndicator) pushFlowsBack(idx int) {
+	pos, neg := mfi.flowsAt(idx)
+	mfi.winPos.pushBack(pos)
+	mfi.winNeg.pushBack(neg)
+}
+
+func (mfi *mfiIndicator) pushFlowsFront(idx int) {
+	pos, neg := mfi.flowsAt(idx)
+	mfi.winPos.pushFront(pos)
+	mfi.winNeg.pushFront(neg)
+}
+
 func (mfi *mfiIndicator) Calculate(index int) decimal.Decimal {
 	if index < mfi.window {
 		return decimal.ZERO
 	}
+	if mfi.window < 1 {
+		// Degenerate window: the historical loop summed nothing, which
+		// falls into the both-flows-zero branch below.
+		return decimal.New(50)
+	}
 
-	positiveFlow := decimal.ZERO
-	negativeFlow := decimal.ZERO
+	mfi.mu.Lock()
+	defer mfi.mu.Unlock()
 
-	for i := 0; i < mfi.window; i++ {
-		idx := index - i
-		if idx <= 0 {
-			break
-		}
-		typicalPrice := mfi.calculateTypicalPrice(idx)
-		prevTypicalPrice := mfi.calculateTypicalPrice(idx - 1)
-		volume := mfi.volume.Calculate(idx)
+	if mfi.has && index == mfi.lastIndex {
+		return mfi.lastValue
+	}
+	if mfi.winPos == nil {
+		mfi.winPos = newSlidingWindow(mfi.window)
+		mfi.winNeg = newSlidingWindow(mfi.window)
+	}
 
-		rawMoneyFlow := typicalPrice.Mul(volume)
-
-		if typicalPrice.GT(prevTypicalPrice) {
-			positiveFlow = positiveFlow.Add(rawMoneyFlow)
-		} else if typicalPrice.LT(prevTypicalPrice) {
-			negativeFlow = negativeFlow.Add(rawMoneyFlow)
+	switch {
+	case mfi.has && index == mfi.lastIndex+1:
+		mfi.pushFlowsBack(index)
+	case mfi.has && index == mfi.lastIndex-1 && mfi.winPos.count == mfi.window:
+		mfi.pushFlowsFront(index - mfi.window + 1)
+	default:
+		mfi.winPos.reset()
+		mfi.winNeg.reset()
+		for i := index - mfi.window + 1; i <= index; i++ {
+			mfi.pushFlowsBack(i)
 		}
 	}
+
+	mfi.lastIndex = index
+	mfi.has = true
+	mfi.lastValue = mfi.value()
+	return mfi.lastValue
+}
+
+func (mfi *mfiIndicator) value() decimal.Decimal {
+	positiveFlow := mfi.winPos.sum
+	negativeFlow := mfi.winNeg.sum
 
 	if negativeFlow.Zero() {
 		if positiveFlow.Zero() {
@@ -60,9 +119,7 @@ func (mfi *mfiIndicator) Calculate(index int) decimal.Decimal {
 	}
 
 	moneyFlowRatio := positiveFlow.Div(negativeFlow)
-	mfiResult := decimal.New(100).Sub(decimal.New(100).Div(moneyFlowRatio.Add(decimal.ONE)))
-
-	return mfiResult
+	return decimal.New(100).Sub(decimal.New(100).Div(moneyFlowRatio.Add(decimal.ONE)))
 }
 
 func (mfi *mfiIndicator) calculateTypicalPrice(index int) decimal.Decimal {

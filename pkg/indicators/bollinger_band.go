@@ -35,6 +35,19 @@ func NewBollingerLowerBandIndicator(indicator Indicator, window int, sigma float
 	}
 }
 
+// NewBollingerBandsIndicator returns the upper and lower Bollinger bands
+// sharing a single SMA and standard-deviation sub-indicator pair. Strategies
+// that evaluate both bands on alternating bars (the common case) advance
+// the shared rolling state once per bar instead of maintaining two copies.
+func NewBollingerBandsIndicator(indicator Indicator, window int, sigma float64) (upper, lower Indicator) {
+	telemetry.ReportUsage("BollingerBands", map[string]string{"window": strconv.Itoa(window), "band": "upper"})
+	telemetry.ReportUsage("BollingerBands", map[string]string{"window": strconv.Itoa(window), "band": "lower"})
+	ma := NewSimpleMovingAverage(indicator, window)
+	stdev := NewWindowedStandardDeviationIndicator(indicator, window)
+	return bbandIndicator{ma: ma, stdev: stdev, muladd: decimal.New(sigma)},
+		bbandIndicator{ma: ma, stdev: stdev, muladd: decimal.New(-sigma)}
+}
+
 func (bbi bbandIndicator) Calculate(index int) decimal.Decimal {
 	return bbi.ma.Calculate(index).Add(bbi.stdev.Calculate(index).Mul(bbi.muladd))
 }

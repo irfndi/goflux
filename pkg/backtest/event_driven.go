@@ -156,6 +156,17 @@ func NewSimulatedBroker(symbol string, initialCapital decimal.Decimal) *Simulate
 	}
 }
 
+// reserveEquity ensures equityHistory can hold n more entries without
+// regrowing. Used by EventDrivenBacktester when the bar count is known.
+func (b *SimulatedBroker) reserveEquity(n int) {
+	if b == nil || cap(b.equityHistory)-len(b.equityHistory) >= n {
+		return
+	}
+	grown := make([]decimal.Decimal, len(b.equityHistory), len(b.equityHistory)+n)
+	copy(grown, b.equityHistory)
+	b.equityHistory = grown
+}
+
 // SubmitOrder submits an order to the broker. It becomes pending and is
 // evaluated against subsequent bars.
 func (b *SimulatedBroker) SubmitOrder(order *trading.Order) {
@@ -180,8 +191,12 @@ func (b *SimulatedBroker) ProcessBar(index int, candle *series.Candle) {
 	}
 	b.mark.advance(candle.ClosePrice)
 
-	var remaining []*trading.Order
-	for _, order := range b.pendingOrders {
+	// Filter pending orders in place: tryFill/handleFilledOrder never submit
+	// new orders, so compacting the backing array is safe and avoids an
+	// allocation per bar with pending orders.
+	pending := b.pendingOrders
+	kept := 0
+	for _, order := range pending {
 		filled := b.tryFill(order, candle)
 		if filled {
 			execution := b.lastExecution
@@ -191,10 +206,14 @@ func (b *SimulatedBroker) ProcessBar(index int, candle *series.Candle) {
 			b.handleFilledOrder(execution, index)
 		}
 		if order.Status != trading.OrderStatusFilled {
-			remaining = append(remaining, order)
+			pending[kept] = order
+			kept++
 		}
 	}
-	b.pendingOrders = remaining
+	for i := kept; i < len(pending); i++ {
+		pending[i] = nil
+	}
+	b.pendingOrders = pending[:kept]
 	if len(b.equityHistory) > 0 {
 		b.equityHistory[len(b.equityHistory)-1] = b.Equity.Add(b.mark.value)
 	}
@@ -701,61 +720,121 @@ func (edb *EventDrivenBacktester) Run(events []Event) (map[string]BacktestResult
 		return make(map[string]BacktestResult), nil
 	}
 
-	sorted := make([]Event, len(events))
-	copy(sorted, events)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		return sorted[i].Timestamp.Before(sorted[j].Timestamp)
-	})
+	// Chronologically ordered inputs are the norm: a stable sort would not
+	// change them, so detect that case in one pass and iterate the caller's
+	// slice directly instead of copying and sorting it.
+	sorted := events
+	alreadySorted := true
+	for i := 1; i < len(events); i++ {
+		if events[i].Timestamp.Before(events[i-1].Timestamp) {
+			alreadySorted = false
+			break
+		}
+	}
+	if !alreadySorted {
+		sorted = make([]Event, len(events))
+		copy(sorted, events)
+		sort.SliceStable(sorted, func(i, j int) bool {
+			return sorted[i].Timestamp.Before(sorted[j].Timestamp)
+		})
+	}
 
-	symbolIndex := make(map[string]int)
+	// Resolve broker+strategy+next-index per symbol once, so the hot loop
+	// pays a single map lookup (or none for a single registered symbol)
+	// instead of three map operations per bar. Registration changes made
+	// mid-run from strategy callbacks are not picked up; register first.
+	states := make(map[string]*eventSymbolState, len(edb.brokers))
+	for symbol, broker := range edb.brokers {
+		strategy, ok := edb.strategies[symbol]
+		if !ok {
+			continue
+		}
+		states[symbol] = &eventSymbolState{broker: broker, strategy: strategy}
+	}
 
-	for _, event := range sorted {
-		switch event.Type {
-		case EventBar:
-			data, ok := event.Data.(BarEventData)
-			if !ok {
-				return nil, errors.New("invalid bar event data")
+	if len(states) == 1 {
+		var soleSymbol string
+		var sole *eventSymbolState
+		for s, st := range states {
+			soleSymbol, sole = s, st
+		}
+		sole.broker.reserveEquity(len(sorted))
+		for i := range sorted {
+			event := &sorted[i]
+			if event.Type != EventBar {
+				continue
 			}
-			if err := edb.processBarEvent(event.Symbol, symbolIndex, data); err != nil {
+			if event.Symbol != soleSymbol {
+				// Payload validation precedes routing, as before.
+				if _, ok := event.Data.(BarEventData); !ok {
+					return nil, errors.New("invalid bar event data")
+				}
+				continue
+			}
+			if err := sole.processBarEvent(event); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		for i := range sorted {
+			event := &sorted[i]
+			if event.Type != EventBar {
+				continue
+			}
+			st := states[event.Symbol]
+			if st == nil {
+				// Still validate bar payloads for unknown symbols, matching
+				// the previous behavior (payload check precedes routing).
+				if _, ok := event.Data.(BarEventData); !ok {
+					return nil, errors.New("invalid bar event data")
+				}
+				continue
+			}
+			if err := st.processBarEvent(event); err != nil {
 				return nil, err
 			}
 		}
 	}
 
-	results := make(map[string]BacktestResult)
+	results := make(map[string]BacktestResult, len(edb.brokers))
+	runAnalyzers := edb.analyzers != nil && len(edb.analyzers.analyzers) > 0
 	for symbol, broker := range edb.brokers {
 		result := broker.BacktestResult()
 
-		metricsTrades := make([]metrics.Trade, len(result.Trades))
-		for i, t := range result.Trades {
-			metricsTrades[i] = metrics.Trade{
-				Profit:    t.Profit,
-				ProfitPct: t.ProfitPercent,
-				Duration:  t.Duration,
-				IsWin:     t.Profit.IsPositive(),
+		if runAnalyzers {
+			// Only materialize the O(n) metrics views when an analyzer
+			// will actually consume them.
+			metricsTrades := make([]metrics.Trade, len(result.Trades))
+			for i, t := range result.Trades {
+				metricsTrades[i] = metrics.Trade{
+					Profit:    t.Profit,
+					ProfitPct: t.ProfitPercent,
+					Duration:  t.Duration,
+					IsWin:     t.Profit.IsPositive(),
+				}
 			}
-		}
 
-		metricsEquityCurve := make([]metrics.EquityPoint, len(broker.equityHistory))
-		peak := broker.InitialCapital
-		for i, eq := range broker.equityHistory {
-			if eq.GT(peak) {
-				peak = eq
+			metricsEquityCurve := make([]metrics.EquityPoint, len(broker.equityHistory))
+			peak := broker.InitialCapital
+			for i, eq := range broker.equityHistory {
+				if eq.GT(peak) {
+					peak = eq
+				}
+				drawdown := peak.Sub(eq)
+				var drawdownPct decimal.Decimal
+				if !peak.IsZero() {
+					drawdownPct = drawdown.Div(peak)
+				}
+				metricsEquityCurve[i] = metrics.EquityPoint{
+					Equity:      eq,
+					Drawdown:    drawdown,
+					DrawdownPct: drawdownPct,
+				}
 			}
-			drawdown := peak.Sub(eq)
-			var drawdownPct decimal.Decimal
-			if !peak.IsZero() {
-				drawdownPct = drawdown.Div(peak)
-			}
-			metricsEquityCurve[i] = metrics.EquityPoint{
-				Equity:      eq,
-				Drawdown:    drawdown,
-				DrawdownPct: drawdownPct,
-			}
-		}
 
-		if edb.analyzers != nil {
 			result.Analysis = edb.analyzers.Run(metricsTrades, metricsEquityCurve)
+		} else if edb.analyzers != nil {
+			result.Analysis = edb.analyzers.Run(nil, nil)
 		}
 		results[symbol] = result
 	}
@@ -763,30 +842,31 @@ func (edb *EventDrivenBacktester) Run(events []Event) (map[string]BacktestResult
 	return results, nil
 }
 
-func (edb *EventDrivenBacktester) processBarEvent(symbol string, symbolIndex map[string]int, data BarEventData) error {
-	broker, ok := edb.brokers[symbol]
-	if !ok {
-		return nil
-	}
+// eventSymbolState bundles the per-symbol lookup results for the event loop.
+type eventSymbolState struct {
+	broker    *SimulatedBroker
+	strategy  trading.Strategy
+	nextIndex int
+}
 
-	strategy, ok := edb.strategies[symbol]
+func (st *eventSymbolState) processBarEvent(event *Event) error {
+	data, ok := event.Data.(BarEventData)
 	if !ok {
-		return nil
+		return errors.New("invalid bar event data")
 	}
-
 	candle := data.Candle
 	if candle == nil {
 		return nil
 	}
 
-	index := symbolIndex[symbol]
-	symbolIndex[symbol] = index + 1
+	index := st.nextIndex
+	st.nextIndex++
 
-	broker.ProcessBar(index, candle)
+	st.broker.ProcessBar(index, candle)
 
-	shouldEnter := strategy.ShouldEnter(index, broker.record)
-	shouldExit := strategy.ShouldExit(index, broker.record)
-	broker.ProcessStrategySignal(shouldEnter, shouldExit, index, candle)
+	shouldEnter := st.strategy.ShouldEnter(index, st.broker.record)
+	shouldExit := st.strategy.ShouldExit(index, st.broker.record)
+	st.broker.ProcessStrategySignal(shouldEnter, shouldExit, index, candle)
 
 	return nil
 }

@@ -109,8 +109,13 @@ func (pm *PerformanceMetrics) Calculate(trades []Trade, equityCurve []EquityPoin
 	var consecutiveLosses, maxConsecutiveLosses int
 	totalWinPct := decimal.ZERO
 	totalLossPct := decimal.ZERO
+	// sumProfitPct accumulates in trade order, exactly as the previous
+	// mean-return loop did, so the risk-adjusted metrics can reuse it
+	// instead of re-summing.
+	sumProfitPct := decimal.ZERO
 
 	for _, trade := range trades {
+		sumProfitPct = sumProfitPct.Add(trade.ProfitPct)
 		if trade.IsWin {
 			pm.WinningTrades++
 			pm.GrossProfit = pm.GrossProfit.Add(trade.Profit)
@@ -163,7 +168,8 @@ func (pm *PerformanceMetrics) Calculate(trades []Trade, equityCurve []EquityPoin
 	}
 
 	pm.calculateDrawdownMetrics(equityCurve)
-	pm.calculateRiskAdjustedMetrics(trades)
+	meanReturn := sumProfitPct.Div(decimal.New(float64(pm.TotalTrades)))
+	pm.calculateRiskAdjustedMetrics(trades, meanReturn)
 }
 
 func (pm *PerformanceMetrics) calculateDrawdownMetrics(equityCurve []EquityPoint) {
@@ -172,22 +178,28 @@ func (pm *PerformanceMetrics) calculateDrawdownMetrics(equityCurve []EquityPoint
 	totalDrawdown := decimal.ZERO
 	totalDrawdownPct := decimal.ZERO
 	peak := decimal.ZERO
+	// peakAtMaxDrawdown remembers the peak in effect when maxDrawdown was
+	// last raised, so MaxDrawdownPct needs one division at the end instead
+	// of one per new maximum (identical operands, identical result).
+	var peakAtMaxDrawdown decimal.Decimal
 
 	for _, point := range equityCurve {
 		if point.Equity.GT(peak) {
 			peak = point.Equity
-		}
-
-		drawdown := peak.Sub(point.Equity)
-		if drawdown.GT(maxDrawdown) {
+		} else if drawdown := peak.Sub(point.Equity); drawdown.GT(maxDrawdown) {
+			// Equity at or below the peak: the only case that can raise the
+			// maximum drawdown (drawdown is zero when equity equals peak,
+			// which never exceeds a non-negative maximum).
 			maxDrawdown = drawdown
-			if !peak.IsZero() {
-				maxDrawdownPct = drawdown.Div(peak)
-			}
+			peakAtMaxDrawdown = peak
 		}
 
 		totalDrawdown = totalDrawdown.Add(point.Drawdown)
 		totalDrawdownPct = totalDrawdownPct.Add(point.DrawdownPct)
+	}
+
+	if !maxDrawdown.IsZero() && !peakAtMaxDrawdown.IsZero() {
+		maxDrawdownPct = maxDrawdown.Div(peakAtMaxDrawdown)
 	}
 
 	pm.MaxDrawdown = maxDrawdown
@@ -207,7 +219,12 @@ func (pm *PerformanceMetrics) calculateDrawdownMetrics(equityCurve []EquityPoint
 	}
 }
 
-func (pm *PerformanceMetrics) calculateRiskAdjustedMetrics(trades []Trade) {
+// calculateRiskAdjustedMetrics computes Sharpe, Sortino and the higher
+// moments from a single shared set of aggregates. The previous code
+// recomputed the mean three times and the standard deviation twice (seven
+// passes over the trades); here each accumulator still receives its terms in
+// trade order, so every sum is bit-identical to the separate loops.
+func (pm *PerformanceMetrics) calculateRiskAdjustedMetrics(trades []Trade, meanReturn decimal.Decimal) {
 	if len(trades) == 0 || pm.TradingDays == 0 {
 		return
 	}
@@ -217,11 +234,20 @@ func (pm *PerformanceMetrics) calculateRiskAdjustedMetrics(trades []Trade) {
 	cagr := pm.calculateCAGR()
 	pm.CAGR = cagr
 
-	sharpe := pm.calculateSharpeRatio(trades, annualizationFactor)
-	pm.SharpeRatio = sharpe
+	stdDev, downsideDev := pm.tradeStdAndDownsideDev(trades, meanReturn)
 
-	sortino := pm.calculateSortinoRatio(trades, annualizationFactor)
-	pm.SortinoRatio = sortino
+	excessReturn := meanReturn.Sub(pm.RiskFreeRate.Div(decimal.New(365.0)))
+	sqrtAnnualization := annualizationFactor.Sqrt()
+
+	pm.SharpeRatio = decimal.ZERO
+	if len(trades) >= 2 && !stdDev.IsZero() {
+		pm.SharpeRatio = excessReturn.Div(stdDev).Mul(sqrtAnnualization)
+	}
+
+	pm.SortinoRatio = decimal.ZERO
+	if len(trades) >= 2 && !downsideDev.IsZero() {
+		pm.SortinoRatio = excessReturn.Div(downsideDev).Mul(sqrtAnnualization)
+	}
 
 	calmar := pm.calculateCalmarRatio(cagr)
 	pm.CalmarRatio = calmar
@@ -232,7 +258,61 @@ func (pm *PerformanceMetrics) calculateRiskAdjustedMetrics(trades []Trade) {
 	burke := pm.calculateBurkeRatio()
 	pm.BurkeRatio = burke
 
-	pm.calculateHigherMoments(trades)
+	pm.calculateHigherMoments(trades, meanReturn, stdDev)
+}
+
+// tradeStdAndDownsideDev computes the sample standard deviation and the
+// downside deviation of trade ProfitPcts around mean in one pass, preserving
+// the per-accumulator addition order of the two original loops.
+func (pm *PerformanceMetrics) tradeStdAndDownsideDev(trades []Trade, mean decimal.Decimal) (stdDev, downsideDev decimal.Decimal) {
+	if len(trades) < 2 {
+		return decimal.ZERO, decimal.ZERO
+	}
+
+	sumSquares := decimal.ZERO
+	downsideSumSquares := decimal.ZERO
+	nDownside := 0
+	for _, trade := range trades {
+		diff := trade.ProfitPct.Sub(mean)
+		sumSquares = sumSquares.Add(diff.Mul(diff))
+		if trade.ProfitPct.LT(mean) {
+			downsideDiff := mean.Sub(trade.ProfitPct)
+			downsideSumSquares = downsideSumSquares.Add(downsideDiff.Mul(downsideDiff))
+			nDownside++
+		}
+	}
+
+	stdDev = sumSquares.Div(decimal.New(float64(len(trades) - 1))).Sqrt()
+	if nDownside < 2 {
+		downsideDev = decimal.New(0.0001)
+	} else {
+		downsideDev = downsideSumSquares.Div(decimal.New(float64(nDownside - 1))).Sqrt()
+	}
+	return stdDev, downsideDev
+}
+
+func (pm *PerformanceMetrics) calculateHigherMoments(trades []Trade, mean, stdDev decimal.Decimal) {
+	if len(trades) < 3 {
+		return
+	}
+	if stdDev.IsZero() {
+		return
+	}
+
+	sumSkewness := decimal.ZERO
+	sumKurtosis := decimal.ZERO
+	for _, trade := range trades {
+		z := trade.ProfitPct.Sub(mean).Div(stdDev)
+		// z^2, z^3 = z^2*z and z^4 = z^2*z^2 are the same multiplications
+		// Pow(3)/Pow(4) performed, without Pow's exponent loop.
+		z2 := z.Mul(z)
+		sumSkewness = sumSkewness.Add(z2.Mul(z))
+		sumKurtosis = sumKurtosis.Add(z2.Mul(z2))
+	}
+
+	n := decimal.New(float64(len(trades)))
+	pm.Skewness = sumSkewness.Div(n)
+	pm.Kurtosis = sumKurtosis.Div(n).Sub(decimal.New(3))
 }
 
 func (pm *PerformanceMetrics) calculateCAGR() decimal.Decimal {
@@ -250,42 +330,6 @@ func (pm *PerformanceMetrics) calculateCAGR() decimal.Decimal {
 	cagr := decimal.New(math.Pow(equityRatio.Float(), exponent))
 
 	return cagr.Sub(decimal.New(1))
-}
-
-func (pm *PerformanceMetrics) calculateSharpeRatio(trades []Trade, annualizationFactor decimal.Decimal) decimal.Decimal {
-	if len(trades) < 2 {
-		return decimal.ZERO
-	}
-
-	meanReturn := pm.calculateMeanReturn(trades)
-	stdDev := pm.calculateStandardDeviation(trades, meanReturn)
-
-	if stdDev.IsZero() {
-		return decimal.ZERO
-	}
-
-	excessReturn := meanReturn.Sub(pm.RiskFreeRate.Div(decimal.New(365.0)))
-	sharpe := excessReturn.Div(stdDev).Mul(annualizationFactor.Sqrt())
-
-	return sharpe
-}
-
-func (pm *PerformanceMetrics) calculateSortinoRatio(trades []Trade, annualizationFactor decimal.Decimal) decimal.Decimal {
-	if len(trades) < 2 {
-		return decimal.ZERO
-	}
-
-	meanReturn := pm.calculateMeanReturn(trades)
-	downsideDev := pm.calculateDownsideDeviation(trades, meanReturn)
-
-	if downsideDev.IsZero() {
-		return decimal.ZERO
-	}
-
-	excessReturn := meanReturn.Sub(pm.RiskFreeRate.Div(decimal.New(365.0)))
-	sortino := excessReturn.Div(downsideDev).Mul(annualizationFactor.Sqrt())
-
-	return sortino
 }
 
 func (pm *PerformanceMetrics) calculateCalmarRatio(cagr decimal.Decimal) decimal.Decimal {
@@ -320,84 +364,6 @@ func (pm *PerformanceMetrics) calculateBurkeRatio() decimal.Decimal {
 	}
 
 	return pm.TotalProfit.Div(drawdownVariance)
-}
-
-func (pm *PerformanceMetrics) calculateMeanReturn(trades []Trade) decimal.Decimal {
-	if len(trades) == 0 {
-		return decimal.ZERO
-	}
-
-	sum := decimal.ZERO
-	for _, trade := range trades {
-		sum = sum.Add(trade.ProfitPct)
-	}
-
-	return sum.Div(decimal.New(float64(len(trades))))
-}
-
-func (pm *PerformanceMetrics) calculateStandardDeviation(trades []Trade, mean decimal.Decimal) decimal.Decimal {
-	if len(trades) < 2 {
-		return decimal.ZERO
-	}
-
-	sumSquares := decimal.ZERO
-	for _, trade := range trades {
-		diff := trade.ProfitPct.Sub(mean)
-		sumSquares = sumSquares.Add(diff.Mul(diff))
-	}
-
-	variance := sumSquares.Div(decimal.New(float64(len(trades) - 1)))
-
-	return variance.Sqrt()
-}
-
-func (pm *PerformanceMetrics) calculateDownsideDeviation(trades []Trade, mean decimal.Decimal) decimal.Decimal {
-	if len(trades) < 2 {
-		return decimal.ZERO
-	}
-
-	sumSquares := decimal.ZERO
-	nDownside := 0
-	for _, trade := range trades {
-		if trade.ProfitPct.LT(mean) {
-			diff := mean.Sub(trade.ProfitPct)
-			sumSquares = sumSquares.Add(diff.Mul(diff))
-			nDownside++
-		}
-	}
-
-	if nDownside < 2 {
-		return decimal.New(0.0001)
-	}
-
-	variance := sumSquares.Div(decimal.New(float64(nDownside - 1)))
-
-	return variance.Sqrt()
-}
-
-func (pm *PerformanceMetrics) calculateHigherMoments(trades []Trade) {
-	if len(trades) < 3 {
-		return
-	}
-
-	mean := pm.calculateMeanReturn(trades)
-	stdDev := pm.calculateStandardDeviation(trades, mean)
-
-	if stdDev.IsZero() {
-		return
-	}
-
-	sumSkewness := decimal.ZERO
-	sumKurtosis := decimal.ZERO
-	for _, trade := range trades {
-		z := trade.ProfitPct.Sub(mean).Div(stdDev)
-		sumSkewness = sumSkewness.Add(z.Pow(3))
-		sumKurtosis = sumKurtosis.Add(z.Pow(4))
-	}
-
-	n := decimal.New(float64(len(trades)))
-	pm.Skewness = sumSkewness.Div(n)
-	pm.Kurtosis = sumKurtosis.Div(n).Sub(decimal.New(3))
 }
 
 func (pm *PerformanceMetrics) String() string {

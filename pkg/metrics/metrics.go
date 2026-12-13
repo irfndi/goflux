@@ -6,6 +6,9 @@ import (
 	"github.com/irfndi/goflux/pkg/decimal"
 )
 
+// sqrt252 is the annualization factor for daily returns, computed once.
+var sqrt252 = decimal.New(252).Sqrt()
+
 // SharpeRatio calculates the Sharpe ratio for a series of returns.
 // The risk-free rate should be a decimal number (e.g., 0.02 for 2%).
 func SharpeRatio(returns []decimal.Decimal, riskFreeRate decimal.Decimal) decimal.Decimal {
@@ -21,7 +24,7 @@ func SharpeRatio(returns []decimal.Decimal, riskFreeRate decimal.Decimal) decima
 	}
 
 	excessReturn := mean.Sub(riskFreeRate)
-	return excessReturn.Div(stdDev).Mul(decimal.New(252).Sqrt())
+	return excessReturn.Div(stdDev).Mul(sqrt252)
 }
 
 // SortinoRatio calculates the Sortino ratio for a series of returns.
@@ -39,7 +42,7 @@ func SortinoRatio(returns []decimal.Decimal, riskFreeRate decimal.Decimal) decim
 	}
 
 	excessReturn := mean.Sub(riskFreeRate)
-	return excessReturn.Div(downsideDev).Mul(decimal.New(252).Sqrt())
+	return excessReturn.Div(downsideDev).Mul(sqrt252)
 }
 
 // CalmarRatio calculates the Calmar ratio given CAGR and maximum drawdown.

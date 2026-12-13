@@ -144,6 +144,57 @@ Run them with:
 go test -run xxx -bench 'BenchmarkWorkload|BenchmarkBacktest|BenchmarkDecimal' -benchmem ./pkg/...
 ```
 
+## Phase 2 (parallel subagents, integrated)
+
+A second pass ran as parallel workstreams with disjoint file scopes.
+Headline additional wins (Apple M1; several measured under parallel load,
+so treat ratios as approximate — allocation counts are exact):
+
+| Area | Change | Result |
+| --- | --- | --- |
+| Ultimate Oscillator scan (20k) | 3 window loops/bar → 6 rolling sums | 65.2 ms → ~6.8 ms (~9×) |
+| Money Flow Index scan (20k) | window loop → rolling +/- flow sums | 32.9 ms → ~3.4 ms (~8×) |
+| Chaikin Money Flow scan (20k) | window loop → rolling sums | 11.7 ms → ~1.7 ms (~6×) |
+| Linear Regression scan (20k) | 2 passes + alloc/bar → rolling Σy, Σy², Σxy | 30.0 ms → ~2.2 ms, 19,982 → 4 allocs |
+| ADX scan (20k) | caches pre-sized (bounded), mutex added | 12.5 MB → 2.6 MB retained, 169 → 9 allocs |
+| Monte Carlo shuffle (200 trades × 2000 sims) | index-buffer simulation instead of copy+shuffle per run; aggregates sorted once | 87.3 ms → 19.5 ms, 69.5 MB → 19.7 MB/op; same-seed results bit-identical |
+| Analyzer registry (5k trades, 20k equity) | fused loops, skipped subtractions on peaks | 2.28 ms → 0.67 ms |
+| PerformanceMetrics.Calculate (5k trades) | 7 trade passes → 3, one drawdown division | 2.09 ms → 1.21 ms |
+| VaR / CVaR (100k returns) | O(n log n) sort → quickselect O(n) | 9.8 ms → 1.0 ms / 8.8 ms → 1.3 ms |
+| Candlestick Detect scan (50k) | fetch-once + precomputed per-candle facts | 34.7 ms → 21.3 ms (back-to-back: −63%) |
+| LoadCSV (100k rows) | fast RFC3339 parser + fast CSV scanner (quoted input delegates to encoding/csv; >32 MB streams) | 86 ms → 30 ms vs phase 1 (174 ms → 30 ms vs original), allocs 200k → 100k, parse 76 ns → 22 ns/op |
+| Resample (100k→5m) | Truncate avoidance, pre-sized output | 7.5 ms → 2.6 ms |
+| Divergence rules (20k scan) | slot-ring cache: 2 indicator calls/bar → 1 | ~2× (366 → 180 ms RSI divergence) |
+| Trailing stop / take-profit (4k-bar position) | O(age) rescans per bar → incremental anchors | 900 ms → 0.14 ms / 636 ms → 0.17 ms |
+| DrawdownProtection / MaxLoss rules (4k trades) | O(#trades) rescan → incremental aggregates | ~15× steady-state per call |
+| GenericSMA(200) scan (20k) | add-only rolling ring with drift rebuilds | 24.6 ms → 0.35 ms (~70×) |
+| Streaming SMA Next (w=200) | ring buffer instead of periodic slice copies | 50.7 ns/op, 31 B → 41.8 ns/op, 0 B |
+
+Concurrency hardening: Aroon, OBV, Accumulation/Distribution, DEMA/TEMA
+(`emaAllIndicator`), ADX, SuperTrend, ParabolicSAR accessors, Hull,
+Klinger, Pivot Points (shared map — previously a fatal
+concurrent-map crash), MAMA/FAMA, VIDYA, and the streaming indicators
+now guard all mutable state with per-instance mutexes. Sequential
+results are unchanged; concurrent `Calculate`/`Next`/`Trend` calls now
+match fresh sequential references under `-race` (tested). Two genuine
+bugs fixed along the way: Aroon returned impossible values (>100) under
+non-sequential access, and `Calculate(-1)` on MAMA panicked (now ZERO).
+
+Decimal correctness fixes found by property testing against `big.Float`:
+`Div(±Inf, ±Inf)` no longer manufactures a corrupt NaN decimal (it
+panics, matching `big.Float` historically), rounding operations on ±Inf
+return ±Inf on both paths, and fast-path rounding no longer produces
+`"-0"` strings.
+
+Dependency updates: testify v1.11.1 → v1.12.1 (no API changes needed;
+`go` directive deliberately stays at 1.21), TypeScript ^5.7 → ^7.0,
+Wrangler ^4.124 → ^4.173, workers-types and pnpm updated (lockfile
+regenerated, typecheck + `wrangler deploy --dry-run` pass), all GitHub
+Actions bumped to latest majors, dependabot now covers npm. Testify was
+also removed from `pkg/testutils` (plain `t.Fatalf` helpers), making it
+a purely test-scoped dependency; `pkg/trading/test.go` (tests that
+never ran due to the filename) was renamed to `rule_test.go`.
+
 ## Notes and remaining bottlenecks
 
 - The pre-existing CodSpeed construction benchmarks build their series
