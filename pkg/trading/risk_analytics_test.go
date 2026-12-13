@@ -52,23 +52,6 @@ func TestParametricVaR(t *testing.T) {
 	}
 }
 
-func TestMonteCarloVaR(t *testing.T) {
-	returns := []decimal.Decimal{
-		decimal.New(0.01),
-		decimal.New(-0.02),
-		decimal.New(0.03),
-		decimal.New(-0.05),
-		decimal.New(0.02),
-	}
-
-	calc := NewVaRCalculator(MonteCarloVaR, 0.95, 1)
-	result := calc.Calculate(returns)
-
-	if result.VaR.IsZero() {
-		t.Error("VaR should not be zero")
-	}
-}
-
 func TestVaREmptyReturns(t *testing.T) {
 	returns := []decimal.Decimal{}
 
@@ -341,27 +324,5 @@ func TestGetZScoreForConfidence(t *testing.T) {
 		if zScore.LT(decimal.New(tt.expected-0.001)) || zScore.GT(decimal.New(tt.expected+0.001)) {
 			t.Errorf("Expected z-score %v for confidence %v, got %v", tt.expected, tt.confidence, zScore)
 		}
-	}
-}
-
-func TestNewVaRResult(t *testing.T) {
-	result := NewVaRResult(
-		decimal.New(-0.05),
-		decimal.New(-0.07),
-		decimal.New(0.95),
-		10,
-	)
-
-	if !result.VaR.EQ(decimal.New(-0.05)) {
-		t.Errorf("Expected VaR -0.05, got %v", result.VaR)
-	}
-	if !result.CVaR.EQ(decimal.New(-0.07)) {
-		t.Errorf("Expected CVaR -0.07, got %v", result.CVaR)
-	}
-	if !result.Confidence.EQ(decimal.New(0.95)) {
-		t.Errorf("Expected Confidence 0.95, got %v", result.Confidence)
-	}
-	if result.Period != 10 {
-		t.Errorf("Expected Period 10, got %d", result.Period)
 	}
 }

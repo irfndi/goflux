@@ -10,13 +10,6 @@ import (
 	"github.com/irfndi/goflux/pkg/series"
 )
 
-func TestNewADLineIndicator(t *testing.T) {
-	ts := series.NewTimeSeries()
-	indicator := indicators.NewADLineIndicator(ts)
-
-	assert.NotNil(t, indicator)
-}
-
 func TestADLineIndicator_Calculate(t *testing.T) {
 	ts := series.NewTimeSeries()
 

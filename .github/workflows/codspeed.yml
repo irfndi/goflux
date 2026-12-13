@@ -18,15 +18,24 @@ jobs:
     name: Run benchmarks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
+          # Go 1.24 as originally configured (successful runs on main);
+          # NOT bumped to 1.26.6 — the hook compile failure reproduced
+          # identically under both, so it was the action/runner combo,
+          # addressed by the action bump below, not the Go version.
           go-version: "1.24"
+          cache: true
 
+      # Action bumped v4.17.6 -> v5.8.1: v4's bundled instrument hooks
+      # fail to compile on current runners (`expected identifier before
+      # 'void'` in core.c, reproduced under both Go 1.24 and 1.26.6).
+      # v5.8.1 keeps the same `mode`/`run` inputs used below.
       - name: Run Go benchmarks
-        uses: CodSpeedHQ/action@v4.17.6
+        uses: CodSpeedHQ/action@v5.8.1
         with:
           mode: walltime
           run: go test -bench=. -benchtime=1s ./...
