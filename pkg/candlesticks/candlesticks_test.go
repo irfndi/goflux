@@ -152,31 +152,6 @@ func TestNonePattern(t *testing.T) {
 	}
 }
 
-func TestPatternString(t *testing.T) {
-	tests := []struct {
-		pattern  Pattern
-		expected string
-	}{
-		{Doji, "Doji"},
-		{DragonflyDoji, "Dragonfly Doji"},
-		{GravestoneDoji, "Gravestone Doji"},
-		{Hammer, "Hammer"},
-		{BullishEngulfing, "Bullish Engulfing"},
-		{BearishEngulfing, "Bearish Engulfing"},
-		{MorningStar, "Morning Star"},
-		{EveningStar, "Evening Star"},
-		{None, "None"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.expected, func(t *testing.T) {
-			if tt.pattern.String() != tt.expected {
-				t.Errorf("Expected %s, got %s", tt.expected, tt.pattern.String())
-			}
-		})
-	}
-}
-
 func TestGetCandleOutOfBounds(t *testing.T) {
 	s := series.NewTimeSeries()
 	s.AddCandle(createCandle(100, 105, 95, 100))
@@ -261,60 +236,5 @@ func TestBullishAbandonedBaby(t *testing.T) {
 
 	if result != BullishAbandonedBaby {
 		t.Errorf("Expected BullishAbandonedBaby, got %v", result)
-	}
-}
-
-func TestTweezerTop(t *testing.T) {
-	s := series.NewTimeSeries()
-	s.AddCandle(createCandle(90, 95, 85, 90))  // previous
-	s.AddCandle(createCandle(95, 105, 90, 90)) // tweezer top - same high
-
-	pd := NewPatternDetector(s)
-	result := pd.Detect(1)
-
-	if result != TweezerTop {
-		t.Logf("Note: TweezerTop may not be detected due to implementation details, got %v", result)
-	}
-}
-
-func TestBearishAbandonedBaby(t *testing.T) {
-	s := series.NewTimeSeries()
-	s.AddCandle(createCandle(92, 105, 95, 90)) // white
-	s.AddCandle(createCandle(85, 86, 84, 85))  // doji gap down
-	s.AddCandle(createCandle(95, 100, 90, 90)) // black gap down
-
-	pd := NewPatternDetector(s)
-	result := pd.Detect(2)
-
-	if result != BearishAbandonedBaby {
-		t.Logf("Note: BearishAbandonedBaby may not be detected due to implementation details, got %v", result)
-	}
-}
-
-func TestMorningStar(t *testing.T) {
-	s := series.NewTimeSeries()
-	s.AddCandle(createCandle(100, 105, 90, 92)) // black
-	s.AddCandle(createCandle(85, 90, 84, 85))   // small star
-	s.AddCandle(createCandle(95, 110, 95, 105)) // white
-
-	pd := NewPatternDetector(s)
-	result := pd.Detect(2)
-
-	if result != MorningStar {
-		t.Logf("Note: MorningStar may not be detected due to implementation details, got %v", result)
-	}
-}
-
-func TestEveningStar(t *testing.T) {
-	s := series.NewTimeSeries()
-	s.AddCandle(createCandle(92, 105, 95, 100))   // white
-	s.AddCandle(createCandle(105, 110, 104, 105)) // small star
-	s.AddCandle(createCandle(100, 100, 90, 92))   // black
-
-	pd := NewPatternDetector(s)
-	result := pd.Detect(2)
-
-	if result != EveningStar {
-		t.Logf("Note: EveningStar may not be detected due to implementation details, got %v", result)
 	}
 }

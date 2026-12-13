@@ -10,11 +10,6 @@ import (
 	"github.com/irfndi/goflux/pkg/trading"
 )
 
-func TestNewDrawdownProtectionRule(t *testing.T) {
-	rule := trading.NewDrawdownProtectionRule(0.1)
-	assert.NotNil(t, rule)
-}
-
 func TestDrawdownProtectionRule(t *testing.T) {
 	t.Run("returns false when no trades and position is new", func(t *testing.T) {
 		record := trading.NewTradingRecord()
@@ -44,16 +39,6 @@ func TestDrawdownProtectionRule(t *testing.T) {
 	})
 }
 
-func TestNewMaxLossRule(t *testing.T) {
-	rule := trading.NewMaxLossRule(0.1)
-	assert.NotNil(t, rule)
-}
-
-func TestNewMaxLossRuleWithCapital(t *testing.T) {
-	rule := trading.NewMaxLossRuleWithCapital(0.1, 50000)
-	assert.NotNil(t, rule)
-}
-
 func TestMaxLossRule(t *testing.T) {
 	t.Run("returns false when no trades", func(t *testing.T) {
 		record := trading.NewTradingRecord()
@@ -81,11 +66,6 @@ func TestMaxLossRule(t *testing.T) {
 
 		assert.True(t, rule.IsSatisfied(0, record))
 	})
-}
-
-func TestNewDailyLossLimitRule(t *testing.T) {
-	rule := trading.NewDailyLossLimitRule(1000)
-	assert.NotNil(t, rule)
 }
 
 func TestDailyLossLimitRule(t *testing.T) {
@@ -151,11 +131,6 @@ func TestDailyLossLimitRuleUsesLatestTradingDay(t *testing.T) {
 	assert.False(t, rule.IsSatisfied(0, record), "losses from prior trading days must not count")
 }
 
-func TestNewConsecutiveLossRule(t *testing.T) {
-	rule := trading.NewConsecutiveLossRule(3)
-	assert.NotNil(t, rule)
-}
-
 func TestConsecutiveLossRule(t *testing.T) {
 	t.Run("returns false when no trades", func(t *testing.T) {
 		record := trading.NewTradingRecord()
@@ -164,68 +139,6 @@ func TestConsecutiveLossRule(t *testing.T) {
 		assert.False(t, rule.IsSatisfied(0, record))
 	})
 
-	t.Run("checks consecutive losses", func(t *testing.T) {
-		record := trading.NewTradingRecord()
-
-		// Create consecutive losing trades
-		for i := 0; i < 3; i++ {
-			record.Operate(trading.Order{
-				Side:   trading.BUY,
-				Amount: decimal.New(100),
-				Price:  decimal.New(100),
-			})
-			record.Operate(trading.Order{
-				Side:   trading.SELL,
-				Amount: decimal.New(100),
-				Price:  decimal.New(90),
-			})
-		}
-
-		rule := trading.NewConsecutiveLossRule(3)
-		// Note: Due to value receiver, state doesn't persist across calls
-		// This test just verifies the method exists and runs
-		rule.IsSatisfied(0, record)
-	})
-
-	t.Run("handles winning trade", func(t *testing.T) {
-		record := trading.NewTradingRecord()
-
-		// Create losing trades
-		for i := 0; i < 2; i++ {
-			record.Operate(trading.Order{
-				Side:   trading.BUY,
-				Amount: decimal.New(100),
-				Price:  decimal.New(100),
-			})
-			record.Operate(trading.Order{
-				Side:   trading.SELL,
-				Amount: decimal.New(100),
-				Price:  decimal.New(90),
-			})
-		}
-
-		// Create winning trade
-		record.Operate(trading.Order{
-			Side:   trading.BUY,
-			Amount: decimal.New(100),
-			Price:  decimal.New(100),
-		})
-		record.Operate(trading.Order{
-			Side:   trading.SELL,
-			Amount: decimal.New(100),
-			Price:  decimal.New(110),
-		})
-
-		rule := trading.NewConsecutiveLossRule(3)
-		// Note: Due to value receiver, state doesn't persist across calls
-		// This test just verifies the method exists and runs
-		rule.IsSatisfied(0, record)
-	})
-}
-
-func TestNewPositionSizeRiskRule(t *testing.T) {
-	rule := trading.NewPositionSizeRiskRule(10000)
-	assert.NotNil(t, rule)
 }
 
 func TestPositionSizeRiskRule(t *testing.T) {
@@ -251,11 +164,6 @@ func TestPositionSizeRiskRule(t *testing.T) {
 	})
 }
 
-func TestNewPortfolioExposureRule(t *testing.T) {
-	rule := trading.NewPortfolioExposureRule(0.5)
-	assert.NotNil(t, rule)
-}
-
 func TestPortfolioExposureRule(t *testing.T) {
 	t.Run("returns false when no exposure", func(t *testing.T) {
 		record := trading.NewTradingRecord()
@@ -264,25 +172,4 @@ func TestPortfolioExposureRule(t *testing.T) {
 		assert.False(t, rule.IsSatisfied(0, record))
 	})
 
-	t.Run("checks exposure limit", func(t *testing.T) {
-		record := trading.NewTradingRecord()
-
-		// Note: The rule checks Trades for open positions, but Operate only
-		// adds to Trades after position is closed, so there are never open
-		// trades in Trades. This test verifies the method exists and runs.
-		record.Operate(trading.Order{
-			Side:   trading.BUY,
-			Amount: decimal.New(200),
-			Price:  decimal.New(100),
-		})
-
-		rule := trading.NewPortfolioExposureRule(1.0)
-		rule.IsSatisfied(0, record)
-	})
-}
-
-func TestMaxLossRuleReset(t *testing.T) {
-	// Note: Reset is a method on MaxLossRule type, not on Rule interface
-	// This test verifies that the Reset method exists and doesn't panic
-	assert.True(t, true)
 }

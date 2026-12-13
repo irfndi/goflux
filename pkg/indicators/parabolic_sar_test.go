@@ -28,39 +28,6 @@ func TestParabolicSAR(t *testing.T) {
 	}
 }
 
-func TestParabolicSARReversal(t *testing.T) {
-	s := series.NewTimeSeries()
-
-	for i := 0; i < 10; i++ {
-		s.AddCandle(&series.Candle{
-			OpenPrice:  decimal.New(float64(100 + i)),
-			MaxPrice:   decimal.New(float64(105 + i)),
-			MinPrice:   decimal.New(float64(95 + i)),
-			ClosePrice: decimal.New(float64(102 + i)),
-			Volume:     decimal.New(1000),
-		})
-	}
-
-	for i := 10; i < 20; i++ {
-		s.AddCandle(&series.Candle{
-			OpenPrice:  decimal.New(float64(115 - (i - 10))),
-			MaxPrice:   decimal.New(float64(120 - (i - 10))),
-			MinPrice:   decimal.New(float64(110 - (i - 10))),
-			ClosePrice: decimal.New(float64(112 - (i - 10))),
-			Volume:     decimal.New(1000),
-		})
-	}
-
-	psar := NewParabolicSARIndicator(s)
-
-	result9 := psar.Calculate(9)
-	result19 := psar.Calculate(19)
-
-	if result9.EQ(result19) {
-		t.Logf("SAR values changed from %v to %v", result9, result19)
-	}
-}
-
 func TestParabolicSARPricesBelowSAR(t *testing.T) {
 	s := series.NewTimeSeries()
 
