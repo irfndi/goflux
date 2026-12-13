@@ -7,7 +7,10 @@ env:
   # with LATEST_GO_VERSION: bump both together (the v2.12.2 binary cannot
   # read Go 1.27 export data).
   GOLANGCI_LINT_VERSION: 'v2.12.2'
-  GOVULNCHECK_VERSION: 'v1.1.4'
+  # Scanner version must support SECURITY_GO_VERSION (its bundled
+  # x/tools SSA builder): v1.1.4 panics under Go 1.27.5, v1.9.0 is the
+  # pairing verified locally under that toolchain.
+  GOVULNCHECK_VERSION: 'v1.9.0'
   # The vulnerability scan runs on the newest patched Go: govulncheck
   # reports stdlib CVEs for the toolchain in use, so scanning under an
   # ageing patch release (1.26.6 accumulated stdlib CVEs in the live DB)
