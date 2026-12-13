@@ -116,37 +116,40 @@ func (b *Backtester) Run(config BacktestConfig) BacktestResult {
 
 	result := b.calculateResults(trades, equityCurve, config.InitialCapital, equity)
 
-	// Run analyzers
-	metricsTrades := make([]metrics.Trade, len(trades))
-	for i, t := range trades {
-		metricsTrades[i] = metrics.Trade{
-			Profit:    t.Profit,
-			ProfitPct: t.ProfitPercent,
-			Duration:  t.Duration,
-			IsWin:     t.Profit.IsPositive(),
+	// Run analyzers. The metrics views are O(n) to build, so only
+	// materialize them when at least one analyzer is registered.
+	if b.analyzers != nil && len(b.analyzers.analyzers) > 0 {
+		metricsTrades := make([]metrics.Trade, len(trades))
+		for i, t := range trades {
+			metricsTrades[i] = metrics.Trade{
+				Profit:    t.Profit,
+				ProfitPct: t.ProfitPercent,
+				Duration:  t.Duration,
+				IsWin:     t.Profit.IsPositive(),
+			}
 		}
-	}
 
-	metricsEquityCurve := make([]metrics.EquityPoint, len(equityCurve))
-	peak := config.InitialCapital
-	for i, eq := range equityCurve {
-		if eq.GT(peak) {
-			peak = eq
+		metricsEquityCurve := make([]metrics.EquityPoint, len(equityCurve))
+		peak := config.InitialCapital
+		for i, eq := range equityCurve {
+			if eq.GT(peak) {
+				peak = eq
+			}
+			drawdown := peak.Sub(eq)
+			var drawdownPct decimal.Decimal
+			if !peak.IsZero() {
+				drawdownPct = drawdown.Div(peak)
+			}
+			metricsEquityCurve[i] = metrics.EquityPoint{
+				Equity:      eq,
+				Drawdown:    drawdown,
+				DrawdownPct: drawdownPct,
+			}
 		}
-		drawdown := peak.Sub(eq)
-		var drawdownPct decimal.Decimal
-		if !peak.IsZero() {
-			drawdownPct = drawdown.Div(peak)
-		}
-		metricsEquityCurve[i] = metrics.EquityPoint{
-			Equity:      eq,
-			Drawdown:    drawdown,
-			DrawdownPct: drawdownPct,
-		}
-	}
 
-	if b.analyzers != nil {
 		result.Analysis = b.analyzers.Run(metricsTrades, metricsEquityCurve)
+	} else if b.analyzers != nil {
+		result.Analysis = AnalysisResult{}
 	}
 
 	return result

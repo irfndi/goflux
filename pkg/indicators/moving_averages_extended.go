@@ -78,48 +78,22 @@ func (tsi *TimeSeriesIndicator) Calculate(index int) decimal.Decimal {
 
 // RMAIndicator is Running Moving Average (used in RSI, also known as SMMA)
 type rmaIndicator struct {
-	indicator   Indicator
-	window      int
-	alpha       decimal.Decimal
-	resultCache resultCache
-	cacheMu     sync.RWMutex
+	smoother *recursiveSmoother
 }
 
 func NewRMAIndicator(indicator Indicator, window int) Indicator {
 	window = safeWindow(window)
 	return &rmaIndicator{
-		indicator:   indicator,
-		window:      window,
-		alpha:       decimal.ONE.Div(decimal.New(float64(window))),
-		resultCache: make([]*decimal.Decimal, 0, defaultCacheSize),
+		smoother: newRecursiveSmoother(indicator, window, decimal.ONE.Div(decimal.New(float64(window))), false),
 	}
 }
 
 func (rma *rmaIndicator) Calculate(index int) decimal.Decimal {
-	if index < 0 || rma.indicator == nil {
+	if rma.smoother == nil {
 		return decimal.ZERO
 	}
-	if cachedValue := returnIfCached(rma, index, func(i int) decimal.Decimal {
-		return NewSimpleMovingAverage(rma.indicator, rma.window).Calculate(i)
-	}); cachedValue != nil {
-		return *cachedValue
-	}
-
-	todayVal := rma.indicator.Calculate(index)
-	lastVal := rma.Calculate(index - 1)
-
-	// RMA = alpha * today + (1 - alpha) * last
-	result := todayVal.Mul(rma.alpha).Add(lastVal.Mul(decimal.ONE.Sub(rma.alpha)))
-	cacheResult(rma, index, result)
-
-	return result
+	return rma.smoother.Calculate(index)
 }
-
-func (rma *rmaIndicator) cache() resultCache        { return rma.resultCache }
-func (rma *rmaIndicator) setCache(c resultCache)    { rma.resultCache = c }
-func (rma *rmaIndicator) windowSize() int           { return rma.window }
-func (rma *rmaIndicator) cacheMutex() *sync.RWMutex { return &rma.cacheMu }
-func (rma *rmaIndicator) maxCacheSize() int         { return defaultMaxCacheSize }
 
 type trimaIndicator struct {
 	indicator Indicator
@@ -164,31 +138,89 @@ func (t *trimaIndicator) Calculate(index int) decimal.Decimal {
 	return numerator.Div(denom)
 }
 
-// wmaIndicator is the Weighted Moving Average
+// wmaIndicator is the Weighted Moving Average. The weighted sum is
+// maintained incrementally: N(i+1) = N(i) - windowSum(i) + window*x(i+1),
+// with periodic recomputation from the ring buffer to bound drift.
 type wmaIndicator struct {
 	indicator Indicator
 	window    int
+	windowDec decimal.Decimal
+	denomDec  decimal.Decimal
+
+	mu        sync.Mutex
+	win       *slidingWindow
+	weighted  decimal.Decimal
+	lastIndex int
+	has       bool
+	lastValue decimal.Decimal
+	steps     int
 }
 
 // NewWMAIndicator returns a new Weighted Moving Average
 func NewWMAIndicator(indicator Indicator, window int) Indicator {
-	return &wmaIndicator{indicator, window}
+	wma := &wmaIndicator{indicator: indicator, window: window}
+	if window >= 1 {
+		wma.windowDec = decimal.NewFromInt(int64(window))
+		wma.denomDec = decimal.New(float64(window * (window + 1) / 2))
+	}
+	return wma
 }
 
-func (wma wmaIndicator) Calculate(index int) decimal.Decimal {
-	if index < wma.window-1 {
+func (wma *wmaIndicator) recomputeWeighted() {
+	wma.weighted = decimal.ZERO
+	weight := decimal.ZERO
+	wma.win.forEach(func(v decimal.Decimal) {
+		weight = weight.Add(decimal.ONE)
+		wma.weighted = wma.weighted.Add(v.Mul(weight))
+	})
+	wma.steps = 0
+}
+
+func (wma *wmaIndicator) Calculate(index int) decimal.Decimal {
+	if wma.window < 1 || index < wma.window-1 {
 		return decimal.ZERO
 	}
 
-	numerator := decimal.ZERO
-	denominator := decimal.New(float64(wma.window * (wma.window + 1) / 2))
+	wma.mu.Lock()
+	defer wma.mu.Unlock()
 
-	for i := 0; i < wma.window; i++ {
-		weight := decimal.New(float64(wma.window - i))
-		numerator = numerator.Add(wma.indicator.Calculate(index - i).Mul(weight))
+	if wma.has && index == wma.lastIndex {
+		return wma.lastValue
+	}
+	if wma.win == nil {
+		wma.win = newSlidingWindow(wma.window)
 	}
 
-	return numerator.Div(denominator)
+	switch {
+	case wma.has && index == wma.lastIndex+1:
+		v := wma.indicator.Calculate(index)
+		wma.weighted = wma.weighted.Sub(wma.win.sum).Add(v.Mul(wma.windowDec))
+		wma.win.pushBack(v)
+		wma.steps++
+		if wma.steps >= driftCorrectionInterval {
+			wma.recomputeWeighted()
+		}
+	case wma.has && index == wma.lastIndex-1 && wma.win.count == wma.window:
+		newest := wma.win.newest()
+		wma.win.pushFront(wma.indicator.Calculate(index - wma.window + 1))
+		wma.weighted = wma.weighted.Add(wma.win.sum).Sub(newest.Mul(wma.windowDec))
+	default:
+		wma.win.reset()
+		wma.weighted = decimal.ZERO
+		weight := decimal.ZERO
+		for i := index - wma.window + 1; i <= index; i++ {
+			v := wma.indicator.Calculate(i)
+			wma.win.pushBack(v)
+			weight = weight.Add(decimal.ONE)
+			wma.weighted = wma.weighted.Add(v.Mul(weight))
+		}
+		wma.steps = 0
+	}
+
+	wma.lastIndex = index
+	wma.has = true
+	wma.lastValue = wma.weighted.Div(wma.denomDec)
+	return wma.lastValue
 }
 
 // --- T3 (Tillson T3 Moving Average) ---

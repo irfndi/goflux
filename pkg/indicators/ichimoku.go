@@ -23,10 +23,16 @@ type ichimokuIndicator struct {
 	period9  int
 	period26 int
 	period52 int
+
+	// Deque-based (highest high, lowest low) pairs per period, so all
+	// three lines are O(1) amortized per index on sequential scans.
+	tenkanHigh, tenkanLow Indicator
+	kijunHigh, kijunLow   Indicator
+	spanBHigh, spanBLow   Indicator
 }
 
 func NewIchimokuIndicator(s *series.TimeSeries) IchimokuIndicator {
-	return &ichimokuIndicator{
+	ich := &ichimokuIndicator{
 		series:   s,
 		high:     NewHighPriceIndicator(s),
 		low:      NewLowPriceIndicator(s),
@@ -35,6 +41,15 @@ func NewIchimokuIndicator(s *series.TimeSeries) IchimokuIndicator {
 		period26: 26,
 		period52: 52,
 	}
+	if s != nil {
+		ich.tenkanHigh = NewDonchianUpperBandIndicator(s, 9)
+		ich.tenkanLow = NewDonchianLowerBandIndicator(s, 9)
+		ich.kijunHigh = NewDonchianUpperBandIndicator(s, 26)
+		ich.kijunLow = NewDonchianLowerBandIndicator(s, 26)
+		ich.spanBHigh = NewDonchianUpperBandIndicator(s, 52)
+		ich.spanBLow = NewDonchianLowerBandIndicator(s, 52)
+	}
+	return ich
 }
 
 func (i *ichimokuIndicator) Calculate(index int) decimal.Decimal {
@@ -72,6 +87,19 @@ func (i *ichimokuIndicator) calculateKijunSen(index int) decimal.Decimal {
 func (i *ichimokuIndicator) calculateHighestHighLowestLow(index int, period int) decimal.Decimal {
 	if i == nil || i.series == nil || index < period-1 {
 		return decimal.ZERO
+	}
+
+	var high, low Indicator
+	switch period {
+	case i.period9:
+		high, low = i.tenkanHigh, i.tenkanLow
+	case i.period26:
+		high, low = i.kijunHigh, i.kijunLow
+	case i.period52:
+		high, low = i.spanBHigh, i.spanBLow
+	}
+	if high != nil && low != nil {
+		return high.Calculate(index).Add(low.Calculate(index)).Div(decimal.New(2))
 	}
 
 	highestHigh, lowestLow, ok := i.series.HighLow(index-period+1, index+1)

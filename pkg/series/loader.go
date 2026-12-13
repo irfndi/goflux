@@ -45,6 +45,9 @@ func LoadCSV(reader io.Reader, config CSVConfig) (*TimeSeries, error) {
 	}
 
 	csvReader := csv.NewReader(reader)
+	// Records are parsed into candles immediately and never retained, so
+	// the record slice can be reused across rows.
+	csvReader.ReuseRecord = true
 	if config.HasHeader {
 		_, err := csvReader.Read() // Skip header
 		if err != nil {
@@ -117,16 +120,15 @@ func LoadCSV(reader io.Reader, config CSVConfig) (*TimeSeries, error) {
 
 // fixDurations sets each candle's period end from the first interval
 // (1 minute for a single candle), matching historic loader behavior.
+// Callers pass a still-private series, so candles are indexed directly.
 func fixDurations(ts *TimeSeries) {
-	if ts.Length() >= 2 {
-		d := ts.GetCandle(1).Period.Start.Sub(ts.GetCandle(0).Period.Start)
-		for i := 0; i < ts.Length(); i++ {
-			candle := ts.GetCandle(i)
+	if len(ts.Candles) >= 2 {
+		d := ts.Candles[1].Period.Start.Sub(ts.Candles[0].Period.Start)
+		for _, candle := range ts.Candles {
 			candle.Period.End = candle.Period.Start.Add(d)
 		}
-	} else if ts.Length() == 1 {
-		candle := ts.GetCandle(0)
-		candle.Period.End = candle.Period.Start.Add(time.Minute)
+	} else if len(ts.Candles) == 1 {
+		ts.Candles[0].Period.End = ts.Candles[0].Period.Start.Add(time.Minute)
 	}
 }
 

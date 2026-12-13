@@ -9,15 +9,23 @@ import (
 type hmaIndicator struct {
 	indicator   Indicator
 	window      int
+	wmaHalf     Indicator
+	wmaFull     Indicator
 	rawHMACache []decimal.Decimal
 }
 
 // NewHMAIndicator returns a Hull Moving Average indicator.
 // A window <= 0 is treated as 1.
 func NewHMAIndicator(indicator Indicator, window int) Indicator {
+	halfWindow := window / 2
+	if halfWindow < 1 {
+		halfWindow = 1
+	}
 	return &hmaIndicator{
 		indicator:   indicator,
 		window:      safeWindow(window),
+		wmaHalf:     NewWMAIndicator(indicator, halfWindow),
+		wmaFull:     NewWMAIndicator(indicator, safeWindow(window)),
 		rawHMACache: make([]decimal.Decimal, 0),
 	}
 }
@@ -55,13 +63,18 @@ func (h *hmaIndicator) Calculate(index int) decimal.Decimal {
 }
 
 func (h *hmaIndicator) fillRawHMACache(index int) {
-	halfWindow := h.window / 2
-	if halfWindow < 1 {
-		halfWindow = 1
+	wmaHalf := h.wmaHalf
+	wmaFull := h.wmaFull
+	if wmaHalf == nil {
+		halfWindow := h.window / 2
+		if halfWindow < 1 {
+			halfWindow = 1
+		}
+		wmaHalf = NewWMAIndicator(h.indicator, halfWindow)
+		wmaFull = NewWMAIndicator(h.indicator, h.window)
+		h.wmaHalf = wmaHalf
+		h.wmaFull = wmaFull
 	}
-
-	wmaHalf := NewWMAIndicator(h.indicator, halfWindow)
-	wmaFull := NewWMAIndicator(h.indicator, h.window)
 
 	for i := len(h.rawHMACache); i <= index; i++ {
 		valHalf := wmaHalf.Calculate(i)

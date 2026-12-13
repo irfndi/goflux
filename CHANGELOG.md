@@ -7,7 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-_No unreleased changes._
+### Changed
+- Massive performance optimization pass (see docs/PERFORMANCE.md): hybrid float64/big `decimal.Decimal` (zero-allocation fast path with exact big.Float fallback), rolling-window/deque indicator implementations (SMA, EMA/MMA/RMA, RSI, MACD, Bollinger, ATR, Stochastic, Donchian, VWAP, Variance, Vortex, Williams %R, Ichimoku, and more are now O(1) amortized per bar on sequential scans), iterative recursive smoothers replacing the capped 10k recursive cache that turned quadratic on long series, incremental cross rules, prefix-sum VWAP, backtester metrics views built only when analyzers are registered, and CSV loader record reuse. Sequential-scan workloads improve 10×–170,000× depending on indicator, with identical results and near-zero allocations; regression benchmarks added under `BenchmarkWorkload*Scan`, `BenchmarkBacktest*Scan`, and `BenchmarkDecimal*`.
 
 ## [0.0.8] - 2026-08-21
 

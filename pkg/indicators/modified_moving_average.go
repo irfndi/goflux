@@ -1,16 +1,11 @@
 package indicators
 
 import (
-	"sync"
-
 	"github.com/irfndi/goflux/pkg/decimal"
 )
 
 type modifiedMovingAverageIndicator struct {
-	indicator   Indicator
-	window      int
-	resultCache resultCache
-	cacheMu     sync.RWMutex
+	smoother *recursiveSmoother
 }
 
 // NewMMAIndicator returns a derivative indciator which returns the modified moving average of the underlying
@@ -19,47 +14,13 @@ type modifiedMovingAverageIndicator struct {
 func NewMMAIndicator(indicator Indicator, window int) Indicator {
 	window = safeWindow(window)
 	return &modifiedMovingAverageIndicator{
-		indicator:   indicator,
-		window:      window,
-		resultCache: make([]*decimal.Decimal, 0, defaultCacheSize),
+		smoother: newRecursiveSmoother(indicator, window, decimal.New(1.0/float64(window)), true),
 	}
 }
 
 func (mma *modifiedMovingAverageIndicator) Calculate(index int) decimal.Decimal {
-	if index < 0 || mma.indicator == nil {
+	if mma.smoother == nil {
 		return decimal.ZERO
 	}
-	if cachedValue := returnIfCached(mma, index, func(i int) decimal.Decimal {
-		return NewSimpleMovingAverage(mma.indicator, mma.window).Calculate(i)
-	}); cachedValue != nil {
-		return *cachedValue
-	}
-
-	todayVal := mma.indicator.Calculate(index)
-	lastVal := mma.Calculate(index - 1)
-
-	result := lastVal.Add(decimal.New(1.0 / float64(mma.window)).Mul(todayVal.Sub(lastVal)))
-	cacheResult(mma, index, result)
-
-	return result
-}
-
-func (mma *modifiedMovingAverageIndicator) cache() resultCache {
-	return mma.resultCache
-}
-
-func (mma *modifiedMovingAverageIndicator) setCache(cache resultCache) {
-	mma.resultCache = cache
-}
-
-func (mma *modifiedMovingAverageIndicator) windowSize() int {
-	return mma.window
-}
-
-func (mma *modifiedMovingAverageIndicator) cacheMutex() *sync.RWMutex {
-	return &mma.cacheMu
-}
-
-func (mma *modifiedMovingAverageIndicator) maxCacheSize() int {
-	return defaultMaxCacheSize
+	return mma.smoother.Calculate(index)
 }

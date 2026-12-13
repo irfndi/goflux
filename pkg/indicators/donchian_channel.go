@@ -2,16 +2,24 @@ package indicators
 
 import (
 	"strconv"
+	"sync"
 
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 	"github.com/irfndi/goflux/pkg/telemetry"
 )
 
-// donchianUpperBand returns the highest high over the window.
+// donchianUpperBand returns the highest high over the window, maintained
+// with a monotonic deque so sequential scans are O(1) amortized per index.
 type donchianUpperBand struct {
 	series *series.TimeSeries
 	window int
+
+	mu        sync.Mutex
+	ext       slidingExtremum
+	lastIndex int
+	has       bool
+	lastValue decimal.Decimal
 }
 
 // NewDonchianUpperBandIndicator returns the Donchian Channel upper band.
@@ -21,24 +29,77 @@ func NewDonchianUpperBandIndicator(s *series.TimeSeries, window int) Indicator {
 		panic("goflux: Donchian Channel window must be >= 1")
 	}
 	telemetry.ReportUsage("DonchianUpperBand", map[string]string{"window": strconv.Itoa(window)})
-	return donchianUpperBand{series: s, window: window}
+	return &donchianUpperBand{
+		series: s,
+		window: window,
+		ext:    newSlidingExtremum(true, window),
+	}
 }
 
-func (d donchianUpperBand) Calculate(index int) decimal.Decimal {
+func (d *donchianUpperBand) Calculate(index int) decimal.Decimal {
 	if d.series == nil {
 		return decimal.ZERO
 	}
-	length := d.series.Length()
-	if index < 0 || index >= length || index < d.window-1 {
+	if index < 0 || index < d.window-1 {
 		return decimal.ZERO
 	}
-	return highestHigh(d.series, index, d.window)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.has && index == d.lastIndex {
+		return d.lastValue
+	}
+	if d.ext.window != d.window {
+		d.ext = newSlidingExtremum(true, d.window)
+		d.has = false
+	}
+
+	switch {
+	case d.has && index == d.lastIndex+1:
+		candle := d.series.GetCandle(index)
+		if candle == nil {
+			return decimal.ZERO
+		}
+		d.ext.push(index, candle.MaxPrice)
+	default:
+		d.ext.reset()
+		indexCandleOK := false
+		for i := index - d.window + 1; i <= index; i++ {
+			candle := d.series.GetCandle(i)
+			if candle == nil {
+				continue
+			}
+			if i == index {
+				indexCandleOK = true
+			}
+			d.ext.push(i, candle.MaxPrice)
+		}
+		if !indexCandleOK {
+			return decimal.ZERO
+		}
+	}
+
+	value, ok := d.ext.front()
+	if !ok {
+		return decimal.ZERO
+	}
+	d.lastIndex = index
+	d.has = true
+	d.lastValue = value
+	return value
 }
 
 // donchianLowerBand returns the lowest low over the window.
 type donchianLowerBand struct {
 	series *series.TimeSeries
 	window int
+
+	mu        sync.Mutex
+	ext       slidingExtremum
+	lastIndex int
+	has       bool
+	lastValue decimal.Decimal
 }
 
 // NewDonchianLowerBandIndicator returns the Donchian Channel lower band.
@@ -48,18 +109,65 @@ func NewDonchianLowerBandIndicator(s *series.TimeSeries, window int) Indicator {
 		panic("goflux: Donchian Channel window must be >= 1")
 	}
 	telemetry.ReportUsage("DonchianLowerBand", map[string]string{"window": strconv.Itoa(window)})
-	return donchianLowerBand{series: s, window: window}
+	return &donchianLowerBand{
+		series: s,
+		window: window,
+		ext:    newSlidingExtremum(false, window),
+	}
 }
 
-func (d donchianLowerBand) Calculate(index int) decimal.Decimal {
+func (d *donchianLowerBand) Calculate(index int) decimal.Decimal {
 	if d.series == nil {
 		return decimal.ZERO
 	}
-	length := d.series.Length()
-	if index < 0 || index >= length || index < d.window-1 {
+	if index < 0 || index < d.window-1 {
 		return decimal.ZERO
 	}
-	return lowestLow(d.series, index, d.window)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.has && index == d.lastIndex {
+		return d.lastValue
+	}
+	if d.ext.window != d.window {
+		d.ext = newSlidingExtremum(false, d.window)
+		d.has = false
+	}
+
+	switch {
+	case d.has && index == d.lastIndex+1:
+		candle := d.series.GetCandle(index)
+		if candle == nil {
+			return decimal.ZERO
+		}
+		d.ext.push(index, candle.MinPrice)
+	default:
+		d.ext.reset()
+		indexCandleOK := false
+		for i := index - d.window + 1; i <= index; i++ {
+			candle := d.series.GetCandle(i)
+			if candle == nil {
+				continue
+			}
+			if i == index {
+				indexCandleOK = true
+			}
+			d.ext.push(i, candle.MinPrice)
+		}
+		if !indexCandleOK {
+			return decimal.ZERO
+		}
+	}
+
+	value, ok := d.ext.front()
+	if !ok {
+		return decimal.ZERO
+	}
+	d.lastIndex = index
+	d.has = true
+	d.lastValue = value
+	return value
 }
 
 // donchianMiddleBand returns the midpoint between highest high and lowest low.
