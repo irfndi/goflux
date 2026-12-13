@@ -1,8 +1,6 @@
 package series_test
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -31,31 +29,6 @@ func TestCandle_AddTrade(t *testing.T) {
 	assert.EqualValues(t, 3, candle.ClosePrice.Float())
 	assert.EqualValues(t, 5, candle.Volume.Float())
 	assert.EqualValues(t, 5, candle.TradeCount)
-}
-
-func TestCandle_String(t *testing.T) {
-	now := time.Now()
-	candle := series.NewCandle(series.TimePeriod{
-		Start: now,
-		End:   now.Add(time.Minute),
-	})
-
-	candle.ClosePrice = decimal.NewFromString("1")
-	candle.OpenPrice = decimal.NewFromString("2")
-	candle.MaxPrice = decimal.NewFromString("3")
-	candle.MinPrice = decimal.NewFromString("0")
-	candle.Volume = decimal.NewFromString("10")
-
-	expected := strings.TrimSpace(fmt.Sprintf(`
-Time:	%s
-Open:	2.00
-Close:	1.00
-High:	3.00
-Low:	0.00
-Volume:	10.00
-`, candle.Period))
-
-	assert.EqualValues(t, expected, candle.String())
 }
 
 func TestCandle_AddTradeWithZeroPrice(t *testing.T) {

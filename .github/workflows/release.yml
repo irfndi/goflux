@@ -14,19 +14,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          go-version: '1.26'
+          # Exact patch pin, matching LATEST_GO_VERSION in ci.yml.
+          go-version: '1.26.6'
           cache: true
 
-      - name: Run tests
-        run: go test -v ./...
+      - name: Run tests with count/runtime report
+        run: ./scripts/test-report.sh
 
+      # Tool versions pinned; keep in sync with Makefile and ci.yml
+      # (GOLANGCI_LINT_VERSION). Paired with Go 1.26.6 above.
       - name: Install quality tools
         run: |
           go install golang.org/x/tools/cmd/goimports@v0.35.0

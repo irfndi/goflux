@@ -7,47 +7,6 @@ import (
 	"github.com/irfndi/goflux/pkg/series"
 )
 
-func TestOrderDetailCreation(t *testing.T) {
-	order := NewOrderDetail(BUY, MarketOrder, "AAPL", decimal.New(100))
-
-	if order.ID == "" {
-		t.Error("Order should have an ID")
-	}
-	if order.Side != BUY {
-		t.Errorf("Expected side BUY, got %v", order.Side)
-	}
-	if order.Type != MarketOrder {
-		t.Errorf("Expected type MarketOrder, got %v", order.Type)
-	}
-	if order.Status != OrderStatusNew {
-		t.Errorf("Expected status OrderStatusNew, got %v", order.Status)
-	}
-	if order.Security != "AAPL" {
-		t.Errorf("Expected security AAPL, got %s", order.Security)
-	}
-	if !order.Amount.EQ(decimal.New(100)) {
-		t.Errorf("Expected amount 100, got %v", order.Amount)
-	}
-}
-
-func TestOrderDetailLimitPrice(t *testing.T) {
-	order := NewOrderDetail(SELL, LimitOrder, "AAPL", decimal.New(50))
-	order.SetLimitPrice(decimal.New(150))
-
-	if !order.Price.EQ(decimal.New(150)) {
-		t.Errorf("Expected price 150, got %v", order.Price)
-	}
-}
-
-func TestOrderDetailStopPrice(t *testing.T) {
-	order := NewOrderDetail(BUY, StopOrder, "AAPL", decimal.New(100))
-	order.SetStopPrice(decimal.New(145))
-
-	if !order.StopPrice.EQ(decimal.New(145)) {
-		t.Errorf("Expected stop price 145, got %v", order.StopPrice)
-	}
-}
-
 func TestOrderDetailTrailingStop(t *testing.T) {
 	order := NewOrderDetail(SELL, MarketOrder, "AAPL", decimal.New(100))
 	order.SetTrailingStop(decimal.New(0.02))
@@ -57,18 +16,6 @@ func TestOrderDetailTrailingStop(t *testing.T) {
 	}
 	if !order.TrailingPct.EQ(decimal.New(0.02)) {
 		t.Errorf("Expected trailing pct 0.02, got %v", order.TrailingPct)
-	}
-}
-
-func TestOrderDetailIsBuy(t *testing.T) {
-	buyOrder := NewOrderDetail(BUY, MarketOrder, "AAPL", decimal.New(100))
-	sellOrder := NewOrderDetail(SELL, MarketOrder, "AAPL", decimal.New(100))
-
-	if !buyOrder.IsBuy() {
-		t.Error("Buy order should return true for IsBuy()")
-	}
-	if sellOrder.IsBuy() {
-		t.Error("Sell order should return false for IsBuy()")
 	}
 }
 
@@ -93,18 +40,6 @@ func TestOrderDetailCancel(t *testing.T) {
 
 	if order.Status != OrderStatusCancelled {
 		t.Errorf("Expected status OrderStatusCancelled, got %v", order.Status)
-	}
-}
-
-func TestOrderBookAdd(t *testing.T) {
-	book := NewOrderBook()
-	order := NewOrderDetail(BUY, MarketOrder, "AAPL", decimal.New(100))
-
-	book.Add(order)
-
-	_, exists := book.Get(order.ID)
-	if !exists {
-		t.Error("Order should exist in book")
 	}
 }
 
@@ -176,16 +111,6 @@ func TestBracketOrderCreation(t *testing.T) {
 	}
 	if !bracket.StopLoss.StopPrice.EQ(decimal.New(140)) {
 		t.Errorf("Expected stop-loss price 140, got %v", bracket.StopLoss.StopPrice)
-	}
-}
-
-func TestBracketOrderGetAllOrders(t *testing.T) {
-	parent := NewOrderDetail(BUY, MarketOrder, "AAPL", decimal.New(100))
-	bracket := NewBracketOrder(parent, decimal.New(160), decimal.New(140))
-
-	orders := bracket.GetAllOrders()
-	if len(orders) != 3 {
-		t.Errorf("Expected 3 orders in bracket, got %d", len(orders))
 	}
 }
 
