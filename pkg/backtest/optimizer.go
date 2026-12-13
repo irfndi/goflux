@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -398,9 +397,4 @@ func ObjectiveSharpeRatio(result BacktestResult) float64 {
 	}
 
 	return mean / stdDev
-}
-
-// NumCPU returns the number of logical CPUs available.
-func NumCPU() int {
-	return runtime.NumCPU()
 }

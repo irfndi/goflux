@@ -18,7 +18,7 @@ func NewUnstableIndicator(indicator Indicator, unstablePeriod int) Indicator {
 }
 
 func (ui unstableIndicator) Calculate(index int) decimal.Decimal {
-	if index < ui.unstablePeriod {
+	if index < ui.unstablePeriod || ui.indicator == nil {
 		return decimal.ZERO
 	}
 	return ui.indicator.Calculate(index)

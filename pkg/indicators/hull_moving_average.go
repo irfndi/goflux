@@ -12,15 +12,20 @@ type hmaIndicator struct {
 	rawHMACache []decimal.Decimal
 }
 
+// NewHMAIndicator returns a Hull Moving Average indicator.
+// A window <= 0 is treated as 1.
 func NewHMAIndicator(indicator Indicator, window int) Indicator {
 	return &hmaIndicator{
 		indicator:   indicator,
-		window:      window,
+		window:      safeWindow(window),
 		rawHMACache: make([]decimal.Decimal, 0),
 	}
 }
 
 func (h *hmaIndicator) Calculate(index int) decimal.Decimal {
+	if h == nil || index < 0 || h.indicator == nil {
+		return decimal.ZERO
+	}
 	if index < h.window-1 {
 		return decimal.ZERO
 	}
