@@ -9,11 +9,6 @@ import (
 	"github.com/irfndi/goflux/pkg/trading"
 )
 
-func TestNewFixedFractionalSizer(t *testing.T) {
-	sizer := trading.NewFixedFractionalSizer(0.1)
-	assert.NotNil(t, sizer)
-}
-
 func TestFixedFractionalSizerCalculateSize(t *testing.T) {
 	config := trading.PositionSizingConfig{
 		Capital:      decimal.New(10000),
@@ -32,11 +27,6 @@ func TestFixedFractionalSizerCalculateSize(t *testing.T) {
 	assert.Equal(t, decimal.ZERO, size)
 }
 
-func TestNewFixedAmountSizer(t *testing.T) {
-	sizer := trading.NewFixedAmountSizer(100)
-	assert.NotNil(t, sizer)
-}
-
 func TestFixedAmountSizerCalculateSize(t *testing.T) {
 	config := trading.PositionSizingConfig{
 		Capital:      decimal.New(10000),
@@ -49,11 +39,6 @@ func TestFixedAmountSizerCalculateSize(t *testing.T) {
 	size := sizer.CalculateSize(config)
 
 	assert.Equal(t, decimal.New(50), size)
-}
-
-func TestNewKellyCriterionSizer(t *testing.T) {
-	sizer := trading.NewKellyCriterionSizer()
-	assert.NotNil(t, sizer)
 }
 
 func TestKellyCriterionSizerCalculateSize(t *testing.T) {
@@ -78,11 +63,6 @@ func TestKellyCriterionSizerCalculateSize(t *testing.T) {
 	config.AvgLoss = decimal.ZERO
 	size = sizer.CalculateSize(config)
 	assert.Equal(t, decimal.ZERO, size)
-}
-
-func TestNewVolatilityBasedSizer(t *testing.T) {
-	sizer := trading.NewVolatilityBasedSizer(2.0)
-	assert.NotNil(t, sizer)
 }
 
 func TestVolatilityBasedSizerCalculateSize(t *testing.T) {
@@ -114,11 +94,6 @@ func TestVolatilityBasedSizerCalculateSize(t *testing.T) {
 	assert.Equal(t, decimal.ZERO, size)
 }
 
-func TestNewRiskBasedSizer(t *testing.T) {
-	sizer := trading.NewRiskBasedSizer()
-	assert.NotNil(t, sizer)
-}
-
 func TestRiskBasedSizerCalculateSize(t *testing.T) {
 	config := trading.PositionSizingConfig{
 		Capital:      decimal.New(10000),
@@ -144,11 +119,6 @@ func TestRiskBasedSizerCalculateSize(t *testing.T) {
 	config.StopLoss = decimal.New(105)
 	size = sizer.CalculateSize(config)
 	assert.Equal(t, decimal.ZERO, size)
-}
-
-func TestNewCanonicalSizer(t *testing.T) {
-	sizer := trading.NewCanonicalSizer()
-	assert.NotNil(t, sizer)
 }
 
 func TestCanonicalSizerCalculateSize(t *testing.T) {

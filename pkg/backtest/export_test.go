@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -319,6 +320,198 @@ func TestExportEquityCurveEmpty(t *testing.T) {
 	records, err := reader.ReadAll()
 	require.NoError(t, err)
 	assert.Equal(t, 1, len(records)) // header only
+}
+
+// canonicalTrades builds the 1,000-trade fixture for byte-count tests.
+func canonicalTrades(n int) []Trade {
+	trades := make([]Trade, n)
+	for i := range trades {
+		trades[i] = Trade{
+			EntryTime:     i * 10,
+			EntryPrice:    decimal.New(100 + float64(i)*0.01),
+			ExitTime:      i*10 + 5,
+			ExitPrice:     decimal.New(101 + float64(i)*0.01),
+			Direction:     "long",
+			Quantity:      decimal.New(1.5),
+			Profit:        decimal.New(10.25),
+			ProfitPercent: decimal.New(0.0125),
+			Duration:      5,
+		}
+	}
+	return trades
+}
+
+func exportWithFormat(format ExportFormat, export func(*BacktestExporter, *bytes.Buffer) error) []byte {
+	opts := DefaultExportOptions()
+	opts.Format = format
+	buf := &bytes.Buffer{}
+	if err := export(NewBacktestExporter(opts), buf); err != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func TestExportTradesJSONCompactByteCount(t *testing.T) {
+	const n = 1000
+	trades := canonicalTrades(n)
+
+	legacy := exportWithFormat(ExportFormatJSON, func(e *BacktestExporter, buf *bytes.Buffer) error {
+		return e.ExportTrades(trades, buf)
+	})
+	compact := exportWithFormat(ExportFormatJSONCompact, func(e *BacktestExporter, buf *bytes.Buffer) error {
+		return e.ExportTrades(trades, buf)
+	})
+	require.NotEmpty(t, legacy)
+	require.NotEmpty(t, compact)
+	t.Logf("trades(%d): legacy JSON %d bytes (%.1f/trade), compact %d bytes (%.1f/trade, %.1f%% of legacy)",
+		n, len(legacy), float64(len(legacy))/n, len(compact), float64(len(compact))/n,
+		100*float64(len(compact))/float64(len(legacy)))
+	assert.Less(t, 2*len(compact), len(legacy), "compact must be under 50% of legacy")
+
+	var output struct {
+		V      int                 `json:"v"`
+		Trades [][]json.RawMessage `json:"trades"`
+	}
+	require.NoError(t, json.Unmarshal(compact, &output))
+	assert.Equal(t, 1, output.V)
+	require.Len(t, output.Trades, n)
+	require.Len(t, output.Trades[0], 9)
+	assert.Equal(t, "0", string(output.Trades[0][0]))      // entry time
+	assert.Equal(t, "100", string(output.Trades[0][1]))    // entry price, raw number
+	assert.Equal(t, `"long"`, string(output.Trades[0][4])) // direction verbatim
+}
+
+func TestExportEquityCurveJSONCompactByteCount(t *testing.T) {
+	const n = 1000
+	curve := make([]metrics.EquityPoint, n)
+	for i := range curve {
+		curve[i] = metrics.EquityPoint{Equity: decimal.New(10000 + float64(i)), Drawdown: decimal.New(0), DrawdownPct: decimal.New(0)}
+	}
+	// One point with a real drawdown keeps all three columns.
+	curve[n-1].Drawdown = decimal.New(30)
+	curve[n-1].DrawdownPct = decimal.New(0.0285)
+
+	legacy := exportWithFormat(ExportFormatJSON, func(e *BacktestExporter, buf *bytes.Buffer) error {
+		return e.ExportEquityCurve(curve, buf)
+	})
+	compact := exportWithFormat(ExportFormatJSONCompact, func(e *BacktestExporter, buf *bytes.Buffer) error {
+		return e.ExportEquityCurve(curve, buf)
+	})
+	require.NotEmpty(t, legacy)
+	require.NotEmpty(t, compact)
+	t.Logf("equity(%d points): legacy JSON %d bytes, compact %d bytes (%.1f%% of legacy)",
+		n, len(legacy), len(compact), 100*float64(len(compact))/float64(len(legacy)))
+	assert.Less(t, 2*len(compact), len(legacy), "compact must be under 50% of legacy")
+
+	var output struct {
+		V      int                 `json:"v"`
+		Points [][]json.RawMessage `json:"points"`
+	}
+	require.NoError(t, json.Unmarshal(compact, &output))
+	require.Len(t, output.Points, n)
+	assert.Len(t, output.Points[0], 1, "trailing zero drawdown columns trimmed")
+	assert.Len(t, output.Points[n-1], 3)
+}
+
+func TestExportJSONCompactFullAndSummary(t *testing.T) {
+	result := sampleResult()
+	opts := DefaultExportOptions()
+	opts.Format = ExportFormatJSONCompact
+	buf := &bytes.Buffer{}
+	require.NoError(t, NewBacktestExporter(opts).Export(result, buf))
+
+	var output map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &output))
+	assert.Contains(t, output, "summary")
+	assert.Contains(t, output, "trades")
+	assert.Contains(t, output, "analysis")
+
+	var summary map[string]interface{}
+	require.NoError(t, json.Unmarshal(output["summary"], &summary))
+	assert.Equal(t, float64(2), summary["tt"])
+	// Compact summary decimals are raw JSON numbers, not quoted strings.
+	assert.Equal(t, 0.5, summary["wr"])
+
+	// Summary-only export uses the same short keys.
+	buf.Reset()
+	require.NoError(t, NewBacktestExporter(opts).ExportSummary(result, buf))
+	var summaryOnly map[string]interface{}
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &summaryOnly))
+	assert.Equal(t, float64(1050), summaryOnly["fe"])
+
+	// Nil analysis is omitted instead of encoded as null.
+	result.Analysis = nil
+	buf.Reset()
+	require.NoError(t, NewBacktestExporter(opts).Export(result, buf))
+	assert.NotContains(t, buf.String(), `"analysis"`)
+}
+
+func TestExportJSONCompactPreservesValues(t *testing.T) {
+	trades := []Trade{{
+		EntryTime:     3,
+		EntryPrice:    decimal.NewFromString("123456789.123456789"),
+		ExitTime:      9,
+		ExitPrice:     decimal.New(0.045),
+		Direction:     `weird "direction"`,
+		Quantity:      decimal.New(2),
+		Profit:        decimal.New(-10.25),
+		ProfitPercent: decimal.New(0),
+		Duration:      6,
+	}}
+	compact := exportWithFormat(ExportFormatJSONCompact, func(e *BacktestExporter, buf *bytes.Buffer) error {
+		return e.ExportTrades(trades, buf)
+	})
+	require.NotEmpty(t, compact)
+	assert.Contains(t, string(compact), "123456789.123456789")
+	assert.Contains(t, string(compact), `\"direction\"`)
+
+	var output struct {
+		Trades [][]interface{} `json:"trades"`
+	}
+	require.NoError(t, json.Unmarshal(compact, &output))
+	require.Len(t, output.Trades, 1)
+	assert.Equal(t, `weird "direction"`, output.Trades[0][4])
+	assert.Equal(t, float64(3), output.Trades[0][0])
+}
+
+func TestExportJSONCompactPrettyAndEmptyAndNonFinite(t *testing.T) {
+	opts := DefaultExportOptions()
+	opts.Format = ExportFormatJSONCompact
+	opts.PrettyPrint = true
+	buf := &bytes.Buffer{}
+	require.NoError(t, NewBacktestExporter(opts).ExportTrades(sampleResult().Trades, buf))
+	assert.Contains(t, buf.String(), "\n")
+	var parsed map[string]interface{}
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &parsed))
+
+	empty := exportWithFormat(ExportFormatJSONCompact, func(e *BacktestExporter, b *bytes.Buffer) error {
+		return e.ExportTrades([]Trade{}, b)
+	})
+	assert.Equal(t, `{"v":1,"trades":[]}`+"\n", string(empty))
+
+	bad := []Trade{{EntryPrice: decimal.New(math.Inf(1))}}
+	err := NewBacktestExporter(DefaultExportOptions()).ExportTrades(bad, &bytes.Buffer{})
+	require.NoError(t, err, "legacy CSV path unaffected by compact validation")
+	opts.PrettyPrint = false
+	err = NewBacktestExporter(opts).ExportTrades(bad, &bytes.Buffer{})
+	assert.Error(t, err)
+}
+
+func BenchmarkExportTradesJSONCompactBytes(b *testing.B) {
+	trades := canonicalTrades(1000)
+	opts := DefaultExportOptions()
+	opts.Format = ExportFormatJSONCompact
+	exporter := NewBacktestExporter(opts)
+	probe := &bytes.Buffer{}
+	require.NoError(b, exporter.ExportTrades(trades, probe))
+	b.ReportMetric(float64(probe.Len()), "payload-B/op")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf := &bytes.Buffer{}
+		if err := exporter.ExportTrades(trades, buf); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func TestExportSummaryEmptyResult(t *testing.T) {

@@ -10,13 +10,6 @@ import (
 	"github.com/irfndi/goflux/pkg/trading"
 )
 
-func TestNewTradingRecord(t *testing.T) {
-	record := trading.NewTradingRecord()
-
-	assert.Len(t, record.Trades, 0)
-	assert.True(t, record.CurrentPosition().IsNew())
-}
-
 func TestTradingRecord_CurrentTrade(t *testing.T) {
 	record := trading.NewTradingRecord()
 

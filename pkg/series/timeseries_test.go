@@ -114,20 +114,6 @@ func TestTimeSeries_LastCandle(t *testing.T) {
 	assert.EqualValues(t, 2, ts.LastCandle().ClosePrice.Float())
 }
 
-func TestTimeSeries_LastIndex(t *testing.T) {
-	ts := series.NewTimeSeries()
-
-	candle := series.NewCandle(series.NewTimePeriod(time.Now(), time.Minute))
-	ts.AddCandle(candle)
-
-	assert.EqualValues(t, 0, ts.LastIndex())
-
-	candle = series.NewCandle(series.NewTimePeriod(time.Now().Add(time.Minute), time.Minute))
-	ts.AddCandle(candle)
-
-	assert.EqualValues(t, 1, ts.LastIndex())
-}
-
 func TestTimeSeries_GetCandlePair(t *testing.T) {
 	ts := series.NewTimeSeries()
 	first := series.NewCandle(series.NewTimePeriod(time.Now(), time.Minute))

@@ -1,0 +1,59 @@
+name: Fuzz Smoke
+
+# Short fuzz runs (`-fuzztime` per target, see scripts/fuzz-smoke.sh).
+# Kept out of the per-PR CI job: fuzzing is time-boxed exploration, not
+# a deterministic gate, and the suite is fast today. Triggers:
+#   - weekly schedule (Monday 03:17 UTC)
+#   - workflow_dispatch (manual)
+#   - PRs labelled `fuzz-smoke`
+# The script discovers every FuzzXxx in *_test.go and no-ops with an
+# explicit notice while none exist; seed corpora still run as ordinary
+# tests in CI. A failing input lands in <pkg>/testdata/fuzz/<Name>/ and
+# is uploaded below on failure.
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz-smoke:
+    name: Fuzz smoke
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'fuzz-smoke')
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+    - name: Set up Go
+      uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+      with:
+        go-version: '1.26.6'
+        cache: true
+
+    - name: Run fuzz smoke
+      env:
+        FUZZTIME: '10s'
+      run: ./scripts/fuzz-smoke.sh
+
+    - name: Upload failing fuzz inputs
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      if: failure()
+      with:
+        name: fuzz-failures-${{ github.run_id }}
+        path: '**/testdata/fuzz/**'
+        if-no-files-found: ignore
+        retention-days: 14

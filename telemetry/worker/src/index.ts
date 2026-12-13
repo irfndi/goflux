@@ -12,6 +12,29 @@ export interface TelemetryPayload {
   context?: Record<string, string>;
 }
 
+// v2 batch envelope: shared fields once per flush, per-event deltas only.
+// Short keys: l/g/o/a are lib_version/go_version/os/arch, e is the event
+// list; each event has y (0 usage, 1 error), d (ms offset from envelope
+// ts), f/et/eh/c for feature/error_type/error_hash/context.
+export interface BatchEvent {
+  d?: number;
+  y: number;
+  f?: string;
+  et?: string;
+  eh?: string;
+  c?: Record<string, string>;
+}
+
+export interface BatchEnvelope {
+  v: number;
+  l: string;
+  g: string;
+  o: string;
+  a: string;
+  ts: number;
+  e: BatchEvent[];
+}
+
 export interface Env {
   TELEMETRY_TOKEN: string;
   DB: D1Database;
@@ -20,6 +43,8 @@ export interface Env {
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_CONTEXT_ENTRIES = 32;
 const MAX_CONTEXT_VALUE_LENGTH = 256;
+const MAX_BATCH_EVENTS = 100;
+const MAX_TS_DELTA_MS = 24 * 60 * 60 * 1000;
 
 function hashIP(ip: string): string {
   let hash = 5381;
@@ -38,6 +63,36 @@ function jsonResponse(data: unknown, status = 200): Response {
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     },
   });
+}
+
+// Reads a request body, gunzipping when the client sent Content-Encoding:
+// gzip. Returns null when the (decompressed) body exceeds MAX_BODY_BYTES,
+// so a small compressed payload cannot expand past the limit unchecked.
+async function readBodyText(request: Request, gzipped: boolean): Promise<string | null> {
+  let stream = request.body;
+  if (!stream) {
+    return "";
+  }
+  if (gzipped) {
+    stream = stream.pipeThrough(new DecompressionStream("gzip"));
+  }
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
 }
 
 async function storeEvent(db: D1Database, payload: TelemetryPayload, ipHash: string): Promise<void> {
@@ -179,7 +234,7 @@ export default {
         headers: {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, Content-Encoding",
         },
       });
     }
@@ -208,17 +263,36 @@ export default {
       }
 
       try {
-        const body = await request.text();
-        if (new TextEncoder().encode(body).byteLength > MAX_BODY_BYTES) {
+        const encoding = (request.headers.get("Content-Encoding") ?? "").toLowerCase().trim();
+        const gzipped = encoding
+          .split(",")
+          .map((part) => part.trim())
+          .includes("gzip");
+        if (encoding && !gzipped && encoding !== "identity") {
+          return jsonResponse({ error: "unsupported content encoding" }, 415);
+        }
+        const body = await readBodyText(request, gzipped);
+        if (body === null) {
           return jsonResponse({ error: "payload too large" }, 413);
         }
-        const payload = JSON.parse(body) as TelemetryPayload;
+        const parsed = JSON.parse(body) as unknown;
 
-        if (!isValidPayload(payload)) {
+        // Back-compat: v1 single-event bodies stay valid; v2 batches are
+        // expanded to the same TelemetryPayloads before validation/storage.
+        let payloads: TelemetryPayload[] | null;
+        if (parsed !== null && typeof parsed === "object" && (parsed as { v?: unknown }).v === 2) {
+          payloads = expandBatch(parsed);
+        } else {
+          const payload = parsed as TelemetryPayload;
+          payloads = isValidPayload(payload) ? [payload] : null;
+        }
+        if (!payloads) {
           return jsonResponse({ error: "missing required fields" }, 400);
         }
 
-        await storeEvent(env.DB, payload, hashedIP);
+        for (const payload of payloads) {
+          await storeEvent(env.DB, payload, hashedIP);
+        }
 
         return jsonResponse({ ok: true }, 202);
       } catch {
@@ -255,6 +329,49 @@ export default {
     return jsonResponse({ error: "not found" }, 404);
   },
 };
+
+// Expands a v2 envelope into per-event v1 payloads. Returns null if the
+// envelope shape is wrong or any expanded event fails v1 validation, so a
+// batch is stored all-or-nothing like a sequence of valid v1 posts.
+function expandBatch(raw: unknown): TelemetryPayload[] | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const env = raw as BatchEnvelope;
+  if (env.v !== 2 || !Number.isFinite(env.ts)) {
+    return null;
+  }
+  if (!Array.isArray(env.e) || env.e.length === 0 || env.e.length > MAX_BATCH_EVENTS) {
+    return null;
+  }
+  const payloads: TelemetryPayload[] = [];
+  for (const ev of env.e) {
+    if (ev === null || typeof ev !== "object" || Array.isArray(ev)) {
+      return null;
+    }
+    if (ev.y !== 0 && ev.y !== 1) {
+      return null;
+    }
+    const delta = ev.d ?? 0;
+    if (!Number.isInteger(delta) || delta < -MAX_TS_DELTA_MS || delta > MAX_TS_DELTA_MS) {
+      return null;
+    }
+    payloads.push({
+      v: env.v,
+      ts: env.ts + delta,
+      lib_version: env.l,
+      go_version: env.g,
+      os: env.o,
+      arch: env.a,
+      type: ev.y === 1 ? "error" : "usage",
+      feature: ev.f,
+      error_type: ev.et,
+      error_hash: ev.eh,
+      context: ev.c,
+    });
+  }
+  return payloads.every(isValidPayload) ? payloads : null;
+}
 
 function isValidPayload(payload: TelemetryPayload): boolean {
   if (!payload || typeof payload !== "object" || !Number.isInteger(payload.v) || payload.v < 1 || !Number.isFinite(payload.ts)) {

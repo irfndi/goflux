@@ -14,7 +14,14 @@ linters:
     - govet
     - ineffassign
     - staticcheck
+    # unused (staticcheck U1000) is the deadcode gate: golangci-lint v2 has
+    # no standalone `deadcode` linter (verified: "unknown linters: 'deadcode'"
+    # on golangci-lint 2.16). For a reachability audit of exported API too,
+    # run: go run golang.org/x/tools/cmd/deadcode@latest -test ./...
     - unused
+    # depguard enforces the import boundary below (test-only packages must
+    # not leak into production code).
+    - depguard
     - misspell
     - unconvert
     - gosec
@@ -32,6 +39,24 @@ linters:
     gosec:
       excludes:
         - G104  # Audit errors not checked (we handle this case-by-case)
+
+    depguard:
+      rules:
+        # Test-only dependencies must not be imported by production code.
+        # pkg/testutils is exempt: it is itself a test-support package whose
+        # exported helpers are called from tests (it legitimately uses
+        # testing/testify in its own non-test file).
+        no-test-dependencies-in-production:
+          files:
+            - "!$test"
+            - "!**/pkg/testutils/**"
+          deny:
+            - pkg: "github.com/irfndi/goflux/pkg/testutils"
+              desc: "test utilities may only be imported from test files"
+            - pkg: "testing$"
+              desc: "the testing package may only be imported from test files"
+            - pkg: "github.com/stretchr/testify"
+              desc: "testify may only be imported from test files"
 
   exclusions:
     rules:

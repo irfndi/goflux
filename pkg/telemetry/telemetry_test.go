@@ -1,7 +1,6 @@
 package telemetry
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -54,13 +53,11 @@ func setFastFlush() {
 }
 
 func TestReportError(t *testing.T) {
-	received := make(chan Payload, 1)
+	received := make(chan capturedRequest, 1)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		var p Payload
-		_ = json.Unmarshal(body, &p)
-		received <- p
+		received <- capturedRequest{body: body, contentEncoding: r.Header.Get("Content-Encoding")}
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer ts.Close()
@@ -72,7 +69,10 @@ func TestReportError(t *testing.T) {
 	ReportError(errors.New("something went wrong"), map[string]string{"indicator": "EMA"})
 
 	select {
-	case p := <-received:
+	case c := <-received:
+		payloads := decodeBatch(t, c.body, c.contentEncoding)
+		require.Len(t, payloads, 1)
+		p := payloads[0]
 		assert.Equal(t, "error", p.Type)
 		assert.Equal(t, libVersion, p.LibVersion)
 		assert.Equal(t, runtime.Version(), p.GoVersion)
@@ -88,13 +88,11 @@ func TestReportError(t *testing.T) {
 }
 
 func TestReportUsage(t *testing.T) {
-	received := make(chan Payload, 1)
+	received := make(chan capturedRequest, 1)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		var p Payload
-		_ = json.Unmarshal(body, &p)
-		received <- p
+		received <- capturedRequest{body: body, contentEncoding: r.Header.Get("Content-Encoding")}
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer ts.Close()
@@ -106,7 +104,10 @@ func TestReportUsage(t *testing.T) {
 	ReportUsage("BollingerBands", map[string]string{"window": "20"})
 
 	select {
-	case p := <-received:
+	case c := <-received:
+		payloads := decodeBatch(t, c.body, c.contentEncoding)
+		require.Len(t, payloads, 1)
+		p := payloads[0]
 		assert.Equal(t, "usage", p.Type)
 		assert.Equal(t, "BollingerBands", p.Feature)
 		assert.Equal(t, "20", p.Context["window"])
