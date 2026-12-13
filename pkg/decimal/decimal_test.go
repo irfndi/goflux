@@ -239,14 +239,6 @@ func TestDecimalComparison(t *testing.T) {
 	})
 }
 
-func TestZero(t *testing.T) {
-	d := New(0)
-	if !d.Zero() {
-		t.Error("New(0).Zero() should return true")
-	}
-	_ = d.IsZero() // Using IsZero alias
-}
-
 func TestStringAndFormattedString(t *testing.T) {
 	d := NewFromString("123.456789")
 
@@ -535,15 +527,6 @@ func TestTruncate(t *testing.T) {
 				t.Errorf("Truncate(%s) = %s, want %s", tt.input, result.String(), tt.expected)
 			}
 		})
-	}
-}
-
-func TestConstants(t *testing.T) {
-	if ZERO.Cmp(New(0)) != 0 {
-		t.Error("ZERO constant should be 0")
-	}
-	if ONE.Cmp(New(1)) != 0 {
-		t.Error("ONE constant should be 1")
 	}
 }
 

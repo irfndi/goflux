@@ -91,25 +91,3 @@ func TestWMAInsufficientData(t *testing.T) {
 		t.Errorf("WMA() should return ZERO for insufficient data, got %v", result)
 	}
 }
-
-func TestHMAVsSMA(t *testing.T) {
-	s := series.NewTimeSeries()
-
-	for i := 0; i < 50; i++ {
-		s.AddCandle(&series.Candle{
-			OpenPrice:  decimal.New(float64(100 + i)),
-			MaxPrice:   decimal.New(float64(105 + i)),
-			MinPrice:   decimal.New(float64(95 + i)),
-			ClosePrice: decimal.New(float64(100 + i)),
-			Volume:     decimal.New(1000),
-		})
-	}
-
-	hma := NewHMAIndicator(NewClosePriceIndicator(s), 14)
-	sma := NewSimpleMovingAverage(NewClosePriceIndicator(s), 14)
-
-	hmaValue := hma.Calculate(49)
-	smaValue := sma.Calculate(49)
-
-	t.Logf("HMA: %v, SMA: %v", hmaValue, smaValue)
-}

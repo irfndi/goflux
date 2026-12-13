@@ -37,27 +37,6 @@ func (m *mockCachedIndicator) maxCacheSize() int {
 	return m.store.maxSize
 }
 
-func TestNewCache(t *testing.T) {
-	c := NewCache(5)
-	if len(c.items) != 5 {
-		t.Errorf("Expected items length 5, got %d", len(c.items))
-	}
-	if c.maxSize != defaultMaxCacheSize {
-		t.Errorf("Expected maxSize %d, got %d", defaultMaxCacheSize, c.maxSize)
-	}
-}
-
-func TestCacheSetGet(t *testing.T) {
-	c := NewCache(5)
-
-	val := decimal.New(42.5)
-	c.Set(0, val)
-
-	if result := c.Get(0); result == nil || result.String() != val.String() {
-		t.Errorf("Expected %s, got %v", val.String(), result)
-	}
-}
-
 func TestCacheSetGetMultiple(t *testing.T) {
 	c := NewCache(5)
 

@@ -24,16 +24,6 @@ func TestStrategyRegistry(t *testing.T) {
 		assert.Contains(t, list, "adx_trending")
 	})
 
-	t.Run("Instantiate sma_cross_fast", func(t *testing.T) {
-		params := map[string]interface{}{
-			"fast_period": 2,
-			"slow_period": 5,
-		}
-		strategy, err := registry.Instantiate("sma_cross_fast", ts, params)
-		assert.NoError(t, err)
-		assert.NotNil(t, strategy)
-	})
-
 	t.Run("Instantiate all default strategies", func(t *testing.T) {
 		cases := []struct {
 			name           string
@@ -112,19 +102,6 @@ func TestStrategyRegistry(t *testing.T) {
 			assert.True(t, ok, tc.name)
 			assert.Equal(t, tc.unstablePeriod, rs.UnstablePeriod, tc.name)
 		}
-	})
-
-	t.Run("Serialization", func(t *testing.T) {
-		params := map[string]interface{}{
-			"fast_period": 2,
-			"slow_period": 5,
-		}
-		data, err := trading.SerializeStrategy("sma_cross_fast", params)
-		assert.NoError(t, err)
-
-		strategy, err := trading.DeserializeStrategy(data, ts)
-		assert.NoError(t, err)
-		assert.NotNil(t, strategy)
 	})
 
 	t.Run("Serialization for all default strategies", func(t *testing.T) {

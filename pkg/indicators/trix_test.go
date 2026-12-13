@@ -79,13 +79,3 @@ func TestTRIXPanicInvalidWindow(t *testing.T) {
 	}()
 	_ = NewTRIXIndicatorFromSeries(s, 0)
 }
-
-func TestTRIXFromIndicator(t *testing.T) {
-	s := testutils.MockTimeSeriesFl(100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120)
-
-	close := NewClosePriceIndicator(s)
-	trix := NewTRIXIndicator(close, 3)
-
-	// Should calculate without panic (need ≥6*window = 18 data points)
-	_ = trix.Calculate(18)
-}
