@@ -276,7 +276,7 @@ func CalculatePortfolioVaR(returns []decimal.Decimal, weights []decimal.Decimal,
 }
 
 func CalculateRollingVaR(prices []decimal.Decimal, window int, confidence float64, method VaRMethod) []*VaRResult {
-	if len(prices) < window+1 {
+	if window < 1 || len(prices) < window+1 {
 		return []*VaRResult{}
 	}
 
@@ -301,10 +301,10 @@ func CalculateMaximumDrawdown(equityCurve []decimal.Decimal) decimal.Decimal {
 	}
 
 	maxDrawdown := decimal.ZERO
-	peak := equityCurve[0]
+	var peak decimal.Decimal
 
-	for _, value := range equityCurve {
-		if value.GT(peak) {
+	for i, value := range equityCurve {
+		if i == 0 || value.GT(peak) {
 			peak = value
 		}
 

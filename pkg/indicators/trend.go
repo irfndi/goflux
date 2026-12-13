@@ -11,15 +11,19 @@ type trendLineIndicator struct {
 }
 
 // NewTrendlineIndicator returns an indicator whose output is the slope of the trend
-// line given by the values in the window.
+// line given by the values in the window. A window <= 0 is treated as 1.
 func NewTrendlineIndicator(indicator Indicator, window int) Indicator {
 	return trendLineIndicator{
 		indicator: indicator,
-		window:    window,
+		window:    safeWindow(window),
 	}
 }
 
 func (tli trendLineIndicator) Calculate(index int) decimal.Decimal {
+	if index < 0 || tli.indicator == nil {
+		return decimal.ZERO
+	}
+
 	window := math.Min(index+1, tli.window)
 
 	values := make([]decimal.Decimal, window)

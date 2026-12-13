@@ -21,12 +21,15 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v6
         with:
-          go-version: '1.26'
+          # Exact patch pin, matching LATEST_GO_VERSION in ci.yml.
+          go-version: '1.26.6'
           cache: true
 
-      - name: Run tests
-        run: go test -v ./...
+      - name: Run tests with count/runtime report
+        run: ./scripts/test-report.sh
 
+      # Tool versions pinned; keep in sync with Makefile and ci.yml
+      # (GOLANGCI_LINT_VERSION). Paired with Go 1.26.6 above.
       - name: Install quality tools
         run: |
           go install golang.org/x/tools/cmd/goimports@v0.35.0

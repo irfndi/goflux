@@ -24,7 +24,10 @@ type adxIndicator struct {
 	cacheADX     []decimal.Decimal
 }
 
+// NewADXIndicator returns an Average Directional Index indicator.
+// A period <= 0 is treated as 1.
 func NewADXIndicator(s *series.TimeSeries, period int) Indicator {
+	period = safeWindow(period)
 	telemetry.ReportUsage("ADX", map[string]string{"period": strconv.Itoa(period)})
 	return &adxIndicator{
 		series:       s,
@@ -44,7 +47,7 @@ func NewADXIndicator(s *series.TimeSeries, period int) Indicator {
 }
 
 func (a *adxIndicator) Calculate(index int) decimal.Decimal {
-	if index < 0 || index > a.series.LastIndex() {
+	if a == nil || a.series == nil || index < 0 || index > a.series.LastIndex() {
 		return decimal.ZERO
 	}
 

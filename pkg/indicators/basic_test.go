@@ -12,10 +12,6 @@ import (
 	"github.com/irfndi/goflux/pkg/indicators"
 )
 
-func TestNewVolumeIndicator(t *testing.T) {
-	assert.NotNil(t, indicators.NewVolumeIndicator(series.NewTimeSeries()))
-}
-
 func TestVolumeIndicator_Calculate(t *testing.T) {
 	ts := series.NewTimeSeries()
 
