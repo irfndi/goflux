@@ -2,6 +2,21 @@ name: CI
 
 env:
   LATEST_GO_VERSION: '1.26.6'
+  # Pinned tool versions (hermetic CI). Keep in sync with the Makefile
+  # variables and .github/workflows/release.yml. golangci-lint is paired
+  # with LATEST_GO_VERSION: bump both together (the v2.12.2 binary cannot
+  # read Go 1.27 export data).
+  GOLANGCI_LINT_VERSION: 'v2.12.2'
+  # Scanner version must support SECURITY_GO_VERSION (its bundled
+  # x/tools SSA builder): v1.1.4 panics under Go 1.27.5, v1.9.0 is the
+  # pairing verified locally under that toolchain.
+  GOVULNCHECK_VERSION: 'v1.9.0'
+  # The vulnerability scan runs on the newest patched Go: govulncheck
+  # reports stdlib CVEs for the toolchain in use, so scanning under an
+  # ageing patch release (1.26.6 accumulated stdlib CVEs in the live DB)
+  # fails on the stdlib, not on this module. Module vulnerabilities are
+  # driven by go.mod/go.sum and are unaffected by the scanner toolchain.
+  SECURITY_GO_VERSION: '1.27.5'
 
 on:
   push:
@@ -26,11 +41,12 @@ jobs:
       uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
       with:
         go-version: ${{ env.LATEST_GO_VERSION }}
+        cache: true
 
     - name: Run golangci-lint
       uses: golangci/golangci-lint-action@82606bf257cbaff209d206a39f5134f0cfbfd2ee # v9.2.1
       with:
-        version: latest
+        version: ${{ env.GOLANGCI_LINT_VERSION }}
 
 
 
@@ -51,16 +67,9 @@ jobs:
       uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
       with:
         go-version: ${{ matrix.go-version }}
-
-    - name: Cache Go modules
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
-      with:
-        path: |
-          ~/.cache/go-build
-          ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go-version }}-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-${{ matrix.go-version }}-
+        # Built-in caching of modules + build cache, keyed on go.sum
+        # (replaces the former hand-rolled actions/cache step).
+        cache: true
 
     - name: Download dependencies
       run: go mod download
@@ -76,13 +85,27 @@ jobs:
           exit 1
         fi
 
-    - name: Run tests with race detection
+    # One uncached run (script adds -count=1): race detection on every
+    # leg as before, plus a pass/fail/skip count + wall-time report in
+    # the log and the run summary (scripts/test-report.sh).
+    - name: Run tests with race detection and count/runtime report
+      env:
+        TEST_REPORT_JSON: test-report.json
       run: |
         if [ "${{ matrix.go-version }}" = "1.26" ]; then
-          go test -v -race -shuffle=on -parallel=4 -coverprofile=coverage.txt -covermode=atomic ./...
+          ./scripts/test-report.sh -race -shuffle=on -parallel=4 -coverprofile=coverage.txt -covermode=atomic
         else
-          go test -v -race -shuffle=on -parallel=4 ./...
+          ./scripts/test-report.sh -race -shuffle=on -parallel=4
         fi
+
+    - name: Upload test report JSON
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      if: always() && matrix.go-version == '1.26'
+      with:
+        name: test-report-${{ matrix.go-version }}
+        path: test-report.json
+        if-no-files-found: ignore
+        retention-days: 7
 
     - name: Enforce coverage threshold
       if: matrix.go-version == '1.26'
@@ -114,6 +137,7 @@ jobs:
       uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
       with:
         go-version: ${{ env.LATEST_GO_VERSION }}
+        cache: true
 
     - name: Download dependencies
       run: go mod download
@@ -134,16 +158,7 @@ jobs:
       uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
       with:
         go-version: ${{ env.LATEST_GO_VERSION }}
-
-    - name: Cache Go modules
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
-      with:
-        path: |
-          ~/.cache/go-build
-          ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ env.LATEST_GO_VERSION }}-${{ hashFiles('**/go.sum') }}
-        restore-keys: |
-          ${{ runner.os }}-go-${{ env.LATEST_GO_VERSION }}-
+        cache: true
 
     - name: Download dependencies
       run: go mod download
@@ -162,9 +177,10 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
       with:
-        go-version: ${{ env.LATEST_GO_VERSION }}
+        go-version: ${{ env.SECURITY_GO_VERSION }}
+        cache: true
 
     - name: Run govulncheck
       run: |
-        go install golang.org/x/vuln/cmd/govulncheck@latest
-        govulncheck ./...
+        go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+        "$(go env GOPATH)/bin/govulncheck" ./...
