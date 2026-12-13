@@ -23,7 +23,11 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          go-version: "1.26.6"
+          # Deliberately NOT 1.26.6 like the other workflows: CodSpeed
+          # v4.17.6's bundled instrument hooks fail to compile under
+          # Go 1.26.6 (`expected identifier before 'void'` in core.c).
+          # 1.24 is the proven pairing for this action version.
+          go-version: "1.24"
           cache: true
 
       - name: Run Go benchmarks
