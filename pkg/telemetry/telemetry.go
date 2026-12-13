@@ -5,6 +5,7 @@ package telemetry
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,11 @@ var libVersion = "dev"
 
 const schemaVer = 1
 
+// batchSchemaVer is the v2 wire envelope: shared fields are sent once per
+// flush instead of once per event. The worker accepts both v1 singles and
+// v2 batches and stores identical rows for both.
+const batchSchemaVer = 2
+
 // Payload represents a single telemetry event.
 type Payload struct {
 	V          int               `json:"v"`
@@ -32,6 +38,31 @@ type Payload struct {
 	ErrorType  string            `json:"error_type,omitempty"`
 	ErrorHash  string            `json:"error_hash,omitempty"`
 	Context    map[string]string `json:"context,omitempty"`
+}
+
+// batchEnvelope is the v2 wire format: one POST per flush, with the fields
+// that are identical for every event in the batch (lib/go/os/arch and the
+// base timestamp) sent once. Short keys keep per-event bodies small;
+// TestWireSizeBatchVsSingle pins the saving against the v1 encoding.
+type batchEnvelope struct {
+	V          int          `json:"v"`
+	LibVersion string       `json:"l"`
+	GoVersion  string       `json:"g"`
+	OS         string       `json:"o"`
+	Arch       string       `json:"a"`
+	Ts         int64        `json:"ts"`
+	Events     []batchEvent `json:"e"`
+}
+
+// batchEvent carries only per-event deltas. Type is 0 for usage and 1 for
+// error; Delta is milliseconds from the envelope Ts (omitted when zero).
+type batchEvent struct {
+	Delta     int64             `json:"d,omitempty"`
+	Type      int               `json:"y"`
+	Feature   string            `json:"f,omitempty"`
+	ErrorType string            `json:"et,omitempty"`
+	ErrorHash string            `json:"eh,omitempty"`
+	Context   map[string]string `json:"c,omitempty"`
 }
 
 // Reporter handles telemetry reporting. A nil Reporter is safe to use
@@ -192,8 +223,8 @@ func (r *Reporter) flushLoop() {
 		if len(batch) == 0 {
 			return
 		}
-		for _, p := range batch {
-			r.post(p)
+		for _, body := range encodeBatches(batch) {
+			r.postBatch(body)
 		}
 		batch = batch[:0]
 	}
@@ -221,17 +252,90 @@ func (r *Reporter) flushLoop() {
 	}
 }
 
-func (r *Reporter) post(p Payload) {
-	body, err := json.Marshal(p)
+// encodeBatches marshals a flush into one or more v2 envelopes. Events are
+// grouped into runs that share lib/go/os/arch (in practice a whole flush is
+// one run, since every event comes from this process), preserving order.
+func encodeBatches(batch []Payload) [][]byte {
+	var bodies [][]byte
+	for start := 0; start < len(batch); {
+		end := start + 1
+		for end < len(batch) && sameSharedFields(batch[start], batch[end]) {
+			end++
+		}
+		if body, err := marshalBatch(batch[start:end]); err == nil {
+			bodies = append(bodies, body)
+		}
+		start = end
+	}
+	return bodies
+}
+
+func sameSharedFields(a, b Payload) bool {
+	return a.LibVersion == b.LibVersion && a.GoVersion == b.GoVersion && a.OS == b.OS && a.Arch == b.Arch
+}
+
+func marshalBatch(group []Payload) ([]byte, error) {
+	base := group[0]
+	env := batchEnvelope{
+		V:          batchSchemaVer,
+		LibVersion: base.LibVersion,
+		GoVersion:  base.GoVersion,
+		OS:         base.OS,
+		Arch:       base.Arch,
+		Ts:         base.Ts,
+		Events:     make([]batchEvent, 0, len(group)),
+	}
+	for _, p := range group {
+		ev := batchEvent{
+			Delta:     p.Ts - base.Ts,
+			Feature:   p.Feature,
+			ErrorType: p.ErrorType,
+			ErrorHash: p.ErrorHash,
+			Context:   p.Context,
+		}
+		if p.Type == "error" {
+			ev.Type = 1
+		}
+		env.Events = append(env.Events, ev)
+	}
+	return json.Marshal(env)
+}
+
+func gzipBytes(body []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	w, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 	if err != nil {
-		return
+		return nil, err
+	}
+	if _, err := w.Write(body); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// postBatch sends one batch envelope in a single POST. Gzip is used only
+// when it actually shrinks this body: it pays off once a flush holds
+// several events and is around breakeven on single-event bodies (see the
+// wire-size test for both measurements).
+func (r *Reporter) postBatch(body []byte) {
+	data := body
+	gzipped := false
+	if compressed, err := gzipBytes(body); err == nil && len(compressed) < len(body) {
+		data = compressed
+		gzipped = true
 	}
 
-	req, err := http.NewRequest("POST", r.endpoint, bytes.NewReader(body))
+	req, err := http.NewRequest("POST", r.endpoint, bytes.NewReader(data))
 	if err != nil {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if gzipped {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 	if r.token != "" {
 		req.Header.Set("Authorization", "Bearer "+r.token)
 	}
