@@ -86,6 +86,20 @@ func NewFromBigFloat(fl *big.Float) Decimal {
 
 func fromBig(fl *big.Float) Decimal {
 	f, _ := fl.Float64()
+	// Canonicalize to the float64 fast path when the value's shortest
+	// decimal text is fast-eligible. Without this, a big-path value such
+	// as the prec-256 parse of ".1p0" prints as "0.1" but reparses to
+	// float64(0.1), which is a different binary value — breaking the
+	// String()/JSON round-trip invariant (caught by FuzzDecimalParseString)
+	// and making mathematically equal parses compare unequal. Values
+	// whose shortest text needs >15 significant digits or an exponent
+	// outside [-15, 15] keep full big.Float precision.
+	if a := math.Abs(f); a == 0 || (a >= 1e-16 && a < 1e16) {
+		s := fl.Text('f', -1)
+		if pf, err := strconv.ParseFloat(s, 64); err == nil && fastStringEligible(s, pf) {
+			return Decimal{f: pf}
+		}
+	}
 	return Decimal{val: fl, f: f}
 }
 
