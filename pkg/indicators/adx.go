@@ -2,18 +2,25 @@ package indicators
 
 import (
 	"strconv"
+	"sync"
 
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 	"github.com/irfndi/goflux/pkg/telemetry"
 )
 
+// adxIndicator fills its caches incrementally (O(1) amortized per new bar)
+// and serves repeat/backward queries from them. The caches are mutable
+// state reached from Calculate, so mu guards every cache access; the lock
+// is held across fill + read, following recursiveSmoother's pattern.
 type adxIndicator struct {
-	series       *series.TimeSeries
-	high         Indicator
-	low          Indicator
-	close        Indicator
-	period       int
+	series *series.TimeSeries
+	high   Indicator
+	low    Indicator
+	close  Indicator
+	period int
+
+	mu           sync.Mutex
 	cacheTR      []decimal.Decimal
 	cachePlusDM  []decimal.Decimal
 	cacheMinusDM []decimal.Decimal
@@ -29,20 +36,34 @@ type adxIndicator struct {
 func NewADXIndicator(s *series.TimeSeries, period int) Indicator {
 	period = safeWindow(period)
 	telemetry.ReportUsage("ADX", map[string]string{"period": strconv.Itoa(period)})
+	// The caches grow append-only to the series length; pre-size them so a
+	// sequential scan does not pay repeated growth copies. (Append still
+	// works if the series grows past the initial capacity.)
+	capacity := 0
+	if s != nil {
+		capacity = s.Length()
+	}
+	// Bound the preallocation: on very long series the caches still grow
+	// append-only as needed, but constructing the indicator must not
+	// eagerly allocate O(series length) across eight caches.
+	const maxPrealloc = 8192
+	if capacity > maxPrealloc {
+		capacity = maxPrealloc
+	}
 	return &adxIndicator{
 		series:       s,
 		high:         NewHighPriceIndicator(s),
 		low:          NewLowPriceIndicator(s),
 		close:        NewClosePriceIndicator(s),
 		period:       period,
-		cacheTR:      make([]decimal.Decimal, 0),
-		cachePlusDM:  make([]decimal.Decimal, 0),
-		cacheMinusDM: make([]decimal.Decimal, 0),
-		cacheSmTR:    make([]decimal.Decimal, 0),
-		cacheSmPlus:  make([]decimal.Decimal, 0),
-		cacheSmMinus: make([]decimal.Decimal, 0),
-		cacheDX:      make([]decimal.Decimal, 0),
-		cacheADX:     make([]decimal.Decimal, 0),
+		cacheTR:      make([]decimal.Decimal, 0, capacity),
+		cachePlusDM:  make([]decimal.Decimal, 0, capacity),
+		cacheMinusDM: make([]decimal.Decimal, 0, capacity),
+		cacheSmTR:    make([]decimal.Decimal, 0, capacity),
+		cacheSmPlus:  make([]decimal.Decimal, 0, capacity),
+		cacheSmMinus: make([]decimal.Decimal, 0, capacity),
+		cacheDX:      make([]decimal.Decimal, 0, capacity),
+		cacheADX:     make([]decimal.Decimal, 0, capacity),
 	}
 }
 
@@ -50,6 +71,9 @@ func (a *adxIndicator) Calculate(index int) decimal.Decimal {
 	if a == nil || a.series == nil || index < 0 || index > a.series.LastIndex() {
 		return decimal.ZERO
 	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
 
 	a.fillCaches(index)
 

@@ -16,8 +16,12 @@ func MultiCalculate(index int, indicators ...Indicator) []decimal.Decimal {
 }
 
 // BatchCalculate calculates an indicator for a range of indices.
-// NOTE: This only works for non-recursive indicators (like SMA, RSI, but NOT EMA)
-// unless the cache is already populated or the indicator handles concurrency internally.
+// Indices are evaluated sequentially in the order given, so this is safe
+// for recursive and otherwise stateful indicators (including EMA-style
+// smoothers) and produces exactly the results of calling Calculate on
+// each index in the same order. Ascending indices are the most efficient
+// order for forward-cursor indicators; other orders remain correct
+// because the implementations handle backward and random access.
 func BatchCalculate(ind Indicator, indices []int) []decimal.Decimal {
 	results := make([]decimal.Decimal, len(indices))
 	if ind == nil {

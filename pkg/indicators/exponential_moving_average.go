@@ -2,18 +2,13 @@ package indicators
 
 import (
 	"strconv"
-	"sync"
 
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/telemetry"
 )
 
 type emaIndicator struct {
-	indicator   Indicator
-	window      int
-	alpha       decimal.Decimal
-	resultCache resultCache
-	cacheMu     sync.RWMutex
+	smoother *recursiveSmoother
 }
 
 // NewEMAIndicator returns a derivative indicator which returns the average of the current and preceding values in
@@ -22,44 +17,27 @@ type emaIndicator struct {
 func NewEMAIndicator(indicator Indicator, window int) Indicator {
 	window = safeWindow(window)
 	telemetry.ReportUsage("EMA", map[string]string{"window": strconv.Itoa(window)})
+	alpha := decimal.New(2).Div(decimal.NewFromInt(int64(window + 1)))
 	return &emaIndicator{
-		indicator:   indicator,
-		window:      window,
-		alpha:       decimal.New(2).Div(decimal.NewFromInt(int64(window + 1))),
-		resultCache: make([]*decimal.Decimal, 0, defaultCacheSize),
+		smoother: newRecursiveSmoother(indicator, window, alpha, false),
 	}
 }
 
 func (ema *emaIndicator) Calculate(index int) decimal.Decimal {
-	if index < 0 || ema.indicator == nil {
+	if ema.smoother == nil {
 		return decimal.ZERO
 	}
-	if cachedValue := returnIfCached(ema, index, func(i int) decimal.Decimal {
-		return NewSimpleMovingAverage(ema.indicator, ema.window).Calculate(i)
-	}); cachedValue != nil {
-		return *cachedValue
+	return ema.smoother.Calculate(index)
+}
+
+func (ema *emaIndicator) Lookback() int {
+	if ema.smoother == nil {
+		return 0
 	}
-
-	todayVal := ema.indicator.Calculate(index).Mul(ema.alpha)
-	result := todayVal.Add(ema.Calculate(index - 1).Mul(decimal.ONE.Sub(ema.alpha)))
-
-	cacheResult(ema, index, result)
-
-	return result
+	return ema.smoother.window - 1
 }
 
-func (ema *emaIndicator) cache() resultCache { return ema.resultCache }
-
-func (ema *emaIndicator) setCache(newCache resultCache) {
-	ema.resultCache = newCache
-}
-
-func (ema *emaIndicator) windowSize() int { return ema.window }
-
-func (ema *emaIndicator) cacheMutex() *sync.RWMutex {
-	return &ema.cacheMu
-}
-
-func (ema *emaIndicator) maxCacheSize() int {
-	return defaultMaxCacheSize
+func (ema *emaIndicator) Metadata() IndicatorMetadata {
+	m, _ := GetMetadata("ema")
+	return m
 }

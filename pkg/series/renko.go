@@ -17,27 +17,37 @@ func Renko(s *TimeSeries, brickSize decimal.Decimal) *TimeSeries {
 	currentStartTime := s.Candles[0].Period.Start
 	brickDuration := s.Candles[0].Period.Length()
 
+	// renko is not published yet, so append directly. The ordering
+	// check replicates AddCandle (bricks whose period is not after
+	// the last appended brick are dropped, as before).
 	for _, candle := range s.Candles {
 		price := candle.ClosePrice
 		diff := price.Sub(lastClose)
 
 		for diff.Abs().GTE(brickSize) {
-			brick := NewCandle(NewTimePeriod(currentStartTime, brickDuration))
-			brick.OpenPrice = lastClose
-
+			openPrice := lastClose
+			var closePrice, maxPrice, minPrice decimal.Decimal
 			if diff.IsPositive() {
 				lastClose = lastClose.Add(brickSize)
-				brick.ClosePrice = lastClose
-				brick.MaxPrice = lastClose
-				brick.MinPrice = brick.OpenPrice
+				closePrice = lastClose
+				maxPrice = lastClose
+				minPrice = openPrice
 			} else {
 				lastClose = lastClose.Sub(brickSize)
-				brick.ClosePrice = lastClose
-				brick.MaxPrice = brick.OpenPrice
-				brick.MinPrice = lastClose
+				closePrice = lastClose
+				maxPrice = openPrice
+				minPrice = lastClose
 			}
-
-			renko.AddCandle(brick)
+			brick := &Candle{
+				Period:     NewTimePeriod(currentStartTime, brickDuration),
+				OpenPrice:  openPrice,
+				ClosePrice: closePrice,
+				MaxPrice:   maxPrice,
+				MinPrice:   minPrice,
+			}
+			if len(renko.Candles) == 0 || brick.Period.Since(renko.Candles[len(renko.Candles)-1].Period) >= 0 {
+				renko.Candles = append(renko.Candles, brick)
+			}
 			currentStartTime = currentStartTime.Add(brickDuration)
 			diff = price.Sub(lastClose)
 		}

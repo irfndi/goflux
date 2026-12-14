@@ -1,6 +1,8 @@
 package indicators
 
 import (
+	"sync"
+
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 )
@@ -23,9 +25,20 @@ type ichimokuIndicator struct {
 	period9  int
 	period26 int
 	period52 int
+
+	// Deque-based (highest high, lowest low) pairs per period, so all
+	// three lines are O(1) amortized per index on sequential scans.
+	tenkanHigh, tenkanLow Indicator
+	kijunHigh, kijunLow   Indicator
+	spanBHigh, spanBLow   Indicator
+
+	mu sync.Mutex
 }
 
 func NewIchimokuIndicator(s *series.TimeSeries) IchimokuIndicator {
+	// The donchian pairs are created lazily on first sequential use
+	// (see calculateHighestHighLowestLow): constructing six band
+	// indicators eagerly would dominate single-shot queries.
 	return &ichimokuIndicator{
 		series:   s,
 		high:     NewHighPriceIndicator(s),
@@ -34,6 +47,29 @@ func NewIchimokuIndicator(s *series.TimeSeries) IchimokuIndicator {
 		period9:  9,
 		period26: 26,
 		period52: 52,
+	}
+}
+
+func (i *ichimokuIndicator) pairFor(slot int) (high, low Indicator) {
+	switch slot {
+	case 0:
+		return i.tenkanHigh, i.tenkanLow
+	case 1:
+		return i.kijunHigh, i.kijunLow
+	case 2:
+		return i.spanBHigh, i.spanBLow
+	}
+	return nil, nil
+}
+
+func (i *ichimokuIndicator) setPair(slot int, high, low Indicator) {
+	switch slot {
+	case 0:
+		i.tenkanHigh, i.tenkanLow = high, low
+	case 1:
+		i.kijunHigh, i.kijunLow = high, low
+	case 2:
+		i.spanBHigh, i.spanBLow = high, low
 	}
 }
 
@@ -74,12 +110,37 @@ func (i *ichimokuIndicator) calculateHighestHighLowestLow(index int, period int)
 		return decimal.ZERO
 	}
 
-	highestHigh, lowestLow, ok := i.series.HighLow(index-period+1, index+1)
-	if !ok {
-		return decimal.ZERO
+	slot := -1
+	switch period {
+	case i.period9:
+		slot = 0
+	case i.period26:
+		slot = 1
+	case i.period52:
+		slot = 2
+	}
+	if slot < 0 {
+		// Non-standard period (literal-constructed indicator): legacy scan.
+		highestHigh, lowestLow, ok := i.series.HighLow(index-period+1, index+1)
+		if !ok {
+			return decimal.ZERO
+		}
+		return highestHigh.Add(lowestLow).Div(decimal.New(2))
 	}
 
-	return highestHigh.Add(lowestLow).Div(decimal.New(2))
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	high, low := i.pairFor(slot)
+	if high == nil || low == nil {
+		high = NewDonchianUpperBandIndicator(i.series, period)
+		low = NewDonchianLowerBandIndicator(i.series, period)
+		i.setPair(slot, high, low)
+	}
+	// The donchian bands answer cold single-shot queries via one locked
+	// range scan and warm their deques on sequential continuation, so
+	// both access patterns stay fast through this delegation.
+	return high.Calculate(index).Add(low.Calculate(index)).Div(decimal.New(2))
 }
 
 func (i *ichimokuIndicator) calculateSenkouSpanA(index int) decimal.Decimal {

@@ -15,6 +15,7 @@ type chandelierExitLongIndicator struct {
 	period     int
 	atrWindow  int
 	atr        Indicator
+	upper      Indicator
 	multiplier decimal.Decimal
 }
 
@@ -38,6 +39,7 @@ func NewChandelierExitLong(s *series.TimeSeries, period int, atrWindow int, mult
 		period:     period,
 		atrWindow:  atrWindow,
 		atr:        NewAverageTrueRangeIndicator(s, atrWindow),
+		upper:      NewDonchianUpperBandIndicator(s, period),
 		multiplier: decimal.New(multiplier),
 	}
 }
@@ -53,10 +55,17 @@ func (ce chandelierExitLongIndicator) Calculate(index int) decimal.Decimal {
 		return decimal.ZERO
 	}
 
-	highestHigh := highestHigh(ce.series, index, ce.period)
+	highestHigh := ce.highestHigh(index)
 	atr := ce.atr.Calculate(index)
 
 	return highestHigh.Sub(atr.Mul(ce.multiplier))
+}
+
+func (ce chandelierExitLongIndicator) highestHigh(index int) decimal.Decimal {
+	if ce.upper != nil {
+		return ce.upper.Calculate(index)
+	}
+	return highestHigh(ce.series, index, ce.period)
 }
 
 // ChandelierExitShort calculates the short chandelier exit level:
@@ -66,6 +75,7 @@ type chandelierExitShortIndicator struct {
 	period     int
 	atrWindow  int
 	atr        Indicator
+	lower      Indicator
 	multiplier decimal.Decimal
 }
 
@@ -89,6 +99,7 @@ func NewChandelierExitShort(s *series.TimeSeries, period int, atrWindow int, mul
 		period:     period,
 		atrWindow:  atrWindow,
 		atr:        NewAverageTrueRangeIndicator(s, atrWindow),
+		lower:      NewDonchianLowerBandIndicator(s, period),
 		multiplier: decimal.New(multiplier),
 	}
 }
@@ -104,10 +115,17 @@ func (ce chandelierExitShortIndicator) Calculate(index int) decimal.Decimal {
 		return decimal.ZERO
 	}
 
-	lowestLow := lowestLow(ce.series, index, ce.period)
+	lowestLow := ce.lowestLow(index)
 	atr := ce.atr.Calculate(index)
 
 	return lowestLow.Add(atr.Mul(ce.multiplier))
+}
+
+func (ce chandelierExitShortIndicator) lowestLow(index int) decimal.Decimal {
+	if ce.lower != nil {
+		return ce.lower.Calculate(index)
+	}
+	return lowestLow(ce.series, index, ce.period)
 }
 
 // highestHigh returns the highest high price over the given period ending at index.

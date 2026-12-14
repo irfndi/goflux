@@ -197,9 +197,16 @@ func (o *Optimizer) Optimize(
 			}
 		}
 	} else {
-		// Worker pool for parallel execution.
-		jobs := make(chan map[string]float64)
-		resCh := make(chan ParameterSetResult)
+		// Worker pool for parallel execution. Workers write results into
+		// index-addressed slots (each slot has exactly one writer), so no
+		// results channel or collector goroutine is needed; a small job
+		// buffer smooths hand-off without unbounded memory.
+		indexed := make([]ParameterSetResult, total)
+		jobBuf := workers * 2
+		if jobBuf > total {
+			jobBuf = total
+		}
+		jobs := make(chan int, jobBuf)
 		var wg sync.WaitGroup
 		var completed atomic.Int32
 
@@ -207,10 +214,11 @@ func (o *Optimizer) Optimize(
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for params := range jobs {
+				for idx := range jobs {
+					params := combinations[idx]
 					result := o.runBacktest(ts, strategyFactory, btConfig, params)
 					score := o.config.ObjectiveFunc(result)
-					resCh <- ParameterSetResult{Params: params, Score: score, Result: result}
+					indexed[idx] = ParameterSetResult{Params: params, Score: score, Result: result}
 					if o.config.ProgressFunc != nil {
 						c := int(completed.Add(1))
 						o.config.ProgressFunc(c, total)
@@ -219,24 +227,15 @@ func (o *Optimizer) Optimize(
 			}()
 		}
 
-		// Close results channel when all workers are done.
-		go func() {
-			wg.Wait()
-			close(resCh)
-		}()
+		for idx := range combinations {
+			jobs <- idx
+		}
+		close(jobs)
+		wg.Wait()
 
-		// Send jobs in a goroutine so main can collect results concurrently.
-		go func() {
-			for _, params := range combinations {
-				jobs <- params
-			}
-			close(jobs)
-		}()
-
-		// Collect results.
-		for r := range resCh {
-			results = append(results, r)
-			if len(results) == 1 || r.Score > bestScore {
+		results = indexed
+		for i, r := range results {
+			if i == 0 || r.Score > bestScore {
 				bestScore = r.Score
 				bestConfig = copyParams(r.Params)
 			}
@@ -270,8 +269,8 @@ func (o *Optimizer) generateGridCombinations() []map[string]float64 {
 	// Generate values for each parameter space.
 	valueLists := make([][]float64, len(spaces))
 	for i, ps := range spaces {
-		values := make([]float64, 0)
 		count := int(math.Floor((ps.Max-ps.Min)/ps.Step+1e-9)) + 1
+		values := make([]float64, 0, count)
 		for j := 0; j < count; j++ {
 			value := ps.Min + float64(j)*ps.Step
 			if value > ps.Max+1e-9 {

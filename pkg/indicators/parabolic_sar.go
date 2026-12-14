@@ -132,14 +132,22 @@ func (ps *parabolicSARIndicator) initialize() {
 	ps.initialized = true
 }
 
+// Trend, EP and AF read state mutated by Calculate under ps.mu, so they
+// take the same lock (a plain Mutex, hence Lock rather than RLock).
 func (ps *parabolicSARIndicator) Trend() int {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
 	return ps.trend
 }
 
 func (ps *parabolicSARIndicator) EP() decimal.Decimal {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
 	return ps.prevEP
 }
 
 func (ps *parabolicSARIndicator) AF() decimal.Decimal {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
 	return ps.prevAF
 }

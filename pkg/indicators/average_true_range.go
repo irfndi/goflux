@@ -2,6 +2,7 @@ package indicators
 
 import (
 	"strconv"
+	"sync"
 
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
@@ -9,8 +10,16 @@ import (
 )
 
 type averageTrueRangeIndicator struct {
-	series *series.TimeSeries
-	window int
+	series    *series.TimeSeries
+	window    int
+	windowDec decimal.Decimal
+	trueRange Indicator
+
+	mu        sync.Mutex
+	win       *slidingWindow
+	lastIndex int
+	has       bool
+	lastValue decimal.Decimal
 }
 
 // NewAverageTrueRangeIndicator returns a base indicator that calculates the average true range of the
@@ -21,22 +30,43 @@ func NewAverageTrueRangeIndicator(series *series.TimeSeries, window int) Indicat
 		panic("goflux: ATR window must be >= 2")
 	}
 	telemetry.ReportUsage("ATR", map[string]string{"window": strconv.Itoa(window)})
-	return averageTrueRangeIndicator{
-		series: series,
-		window: window,
+	return &averageTrueRangeIndicator{
+		series:    series,
+		window:    window,
+		windowDec: decimal.NewFromInt(int64(window)),
+		trueRange: NewTrueRangeIndicator(series),
 	}
 }
 
-func (atr averageTrueRangeIndicator) Calculate(index int) decimal.Decimal {
+func (atr *averageTrueRangeIndicator) Calculate(index int) decimal.Decimal {
 	if atr.series == nil || index < atr.window-1 || index >= atr.series.Length() {
 		return decimal.ZERO
 	}
 
-	sum := decimal.ZERO
+	atr.mu.Lock()
+	defer atr.mu.Unlock()
 
-	for i := index; i > index-atr.window; i-- {
-		sum = sum.Add(NewTrueRangeIndicator(atr.series).Calculate(i))
+	if atr.has && index == atr.lastIndex {
+		return atr.lastValue
+	}
+	if atr.win == nil {
+		atr.win = newSlidingWindow(atr.window)
 	}
 
-	return sum.Div(decimal.New(float64(atr.window)))
+	switch {
+	case atr.has && index == atr.lastIndex+1:
+		atr.win.pushBack(atr.trueRange.Calculate(index))
+	case atr.has && index == atr.lastIndex-1 && atr.win.count == atr.window:
+		atr.win.pushFront(atr.trueRange.Calculate(index - atr.window + 1))
+	default:
+		atr.win.reset()
+		for i := index - atr.window + 1; i <= index; i++ {
+			atr.win.pushBack(atr.trueRange.Calculate(i))
+		}
+	}
+
+	atr.lastIndex = index
+	atr.has = true
+	atr.lastValue = atr.win.sum.Div(atr.windowDec)
+	return atr.lastValue
 }

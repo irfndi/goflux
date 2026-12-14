@@ -35,10 +35,10 @@ func (ar *AnalyzerRegistry) Add(analyzer Analyzer) {
 
 // Run executes all registered analyzers and returns the combined results.
 func (ar *AnalyzerRegistry) Run(trades []metrics.Trade, equityCurve []metrics.EquityPoint) AnalysisResult {
-	results := make(AnalysisResult)
 	if ar == nil {
-		return results
+		return make(AnalysisResult)
 	}
+	results := make(AnalysisResult, len(ar.analyzers))
 	for _, analyzer := range ar.analyzers {
 		results[analyzer.Name()] = analyzer.Analyze(trades, equityCurve)
 	}

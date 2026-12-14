@@ -1,38 +1,73 @@
 package indicators
 
 import (
+	"sync"
+
 	"github.com/irfndi/goflux/pkg/decimal"
-	"github.com/irfndi/goflux/pkg/math"
 )
 
+// meanDeviationIndicator averages |x - mean(x)| over the trailing window.
+// The window values are kept in a rolling ring buffer so sequential access
+// costs O(window) arithmetic with no repeated source calls (previously the
+// source was re-queried for every element of every window).
 type meanDeviationIndicator struct {
 	Indicator
-	movingAverage Indicator
-	window        int
+	window    int
+	windowDec decimal.Decimal
+
+	mu        sync.Mutex
+	win       *slidingWindow
+	lastIndex int
+	has       bool
+	lastValue decimal.Decimal
 }
 
 // NewMeanDeviationIndicator returns a derivative Indicator which returns the mean deviation of a base indicator
 // in a given window. Mean deviation is an average of all values on the base indicator from the mean of that indicator.
 func NewMeanDeviationIndicator(indicator Indicator, window int) Indicator {
-	return meanDeviationIndicator{
-		Indicator:     indicator,
-		movingAverage: NewSimpleMovingAverage(indicator, window),
-		window:        window,
+	window = safeWindow(window)
+	return &meanDeviationIndicator{
+		Indicator: indicator,
+		window:    window,
+		windowDec: decimal.NewFromInt(int64(window)),
 	}
 }
 
-func (mdi meanDeviationIndicator) Calculate(index int) decimal.Decimal {
-	if index < mdi.window-1 {
+func (mdi *meanDeviationIndicator) Calculate(index int) decimal.Decimal {
+	if mdi.Indicator == nil || index < mdi.window-1 {
 		return decimal.ZERO
 	}
 
-	average := mdi.movingAverage.Calculate(index)
-	start := math.Max(0, index-mdi.window+1)
-	absoluteDeviations := decimal.New(0)
+	mdi.mu.Lock()
+	defer mdi.mu.Unlock()
 
-	for i := start; i <= index; i++ {
-		absoluteDeviations = absoluteDeviations.Add(average.Sub(mdi.Indicator.Calculate(i)).Abs())
+	if mdi.has && index == mdi.lastIndex {
+		return mdi.lastValue
+	}
+	if mdi.win == nil {
+		mdi.win = newSlidingWindow(mdi.window)
 	}
 
-	return absoluteDeviations.Div(decimal.New(float64(math.Min(mdi.window, index-start+1))))
+	switch {
+	case mdi.has && index == mdi.lastIndex+1:
+		mdi.win.pushBack(mdi.Indicator.Calculate(index))
+	case mdi.has && index == mdi.lastIndex-1 && mdi.win.count == mdi.window:
+		mdi.win.pushFront(mdi.Indicator.Calculate(index - mdi.window + 1))
+	default:
+		mdi.win.reset()
+		for i := index - mdi.window + 1; i <= index; i++ {
+			mdi.win.pushBack(mdi.Indicator.Calculate(i))
+		}
+	}
+
+	mdi.lastIndex = index
+	mdi.has = true
+
+	mean := mdi.win.sum.Div(mdi.windowDec)
+	total := decimal.ZERO
+	mdi.win.forEach(func(v decimal.Decimal) {
+		total = total.Add(mean.Sub(v).Abs())
+	})
+	mdi.lastValue = total.Div(mdi.windowDec)
+	return mdi.lastValue
 }

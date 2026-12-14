@@ -1,12 +1,15 @@
 package indicators
 
 import (
+	"sync"
+
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 )
 
 type obvIndicator struct {
 	Indicator
+	mu     sync.Mutex
 	series *series.TimeSeries
 	close  Indicator
 	volume Indicator
@@ -26,6 +29,9 @@ func (obv *obvIndicator) Calculate(index int) decimal.Decimal {
 	if index < 0 {
 		return decimal.ZERO
 	}
+
+	obv.mu.Lock()
+	defer obv.mu.Unlock()
 
 	if index < len(obv.cache) {
 		return obv.cache[index]

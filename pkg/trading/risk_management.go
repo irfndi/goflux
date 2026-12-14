@@ -1,20 +1,81 @@
 package trading
 
 import (
+	"sync"
 	"time"
 
 	"github.com/irfndi/goflux/pkg/decimal"
 )
 
+// tradeScanState caches the leading trades already folded into a risk
+// rule's aggregate (balance/peak or total PnL), so repeated per-bar checks
+// only process trades appended since the last call instead of rescanning
+// the whole history. The processed prefix is revalidated by trade and
+// order pointer identity on every call, so replacing, reordering or
+// shortening record.Trades, switching records, or replacing a position's
+// entry/exit order forces a rebuild from scratch. It assumes, as
+// TradingRecord.Operate guarantees, that a closed trade recorded in
+// record.Trades is not mutated in place afterwards.
+type tradeFingerprint struct {
+	trade *Position
+	entry *Order
+	exit  *Order
+}
+
+type tradeScanState struct {
+	mu           sync.Mutex
+	record       *TradingRecord
+	capital      decimal.Decimal
+	processed    int
+	fingerprints []tradeFingerprint
+	balance      decimal.Decimal
+	peak         decimal.Decimal
+	totalPL      decimal.Decimal
+}
+
+func (s *tradeScanState) resetProcessed() {
+	s.processed = 0
+	s.fingerprints = s.fingerprints[:0]
+}
+
+// prefixValid reports whether the first s.processed trades still match the
+// fingerprints taken when they were processed. Callers hold s.mu.
+func (s *tradeScanState) prefixValid(trades []*Position) bool {
+	if s.processed > len(trades) || len(s.fingerprints) != s.processed {
+		return false
+	}
+	for i := 0; i < s.processed; i++ {
+		trade := trades[i]
+		if trade == nil {
+			return false
+		}
+		fp := s.fingerprints[i]
+		if trade != fp.trade || trade.entryOrder != fp.entry || trade.exitOrder != fp.exit {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *tradeScanState) remember(trade *Position) {
+	s.fingerprints = append(s.fingerprints, tradeFingerprint{
+		trade: trade,
+		entry: trade.entryOrder,
+		exit:  trade.exitOrder,
+	})
+}
+
 type DrawdownProtectionRule struct {
 	MaxDrawdownPct decimal.Decimal
 	InitialCapital decimal.Decimal
+	state          *tradeScanState
 }
 
 func NewDrawdownProtectionRule(maxDrawdownPct float64) Rule {
 	return &DrawdownProtectionRule{
 		MaxDrawdownPct: decimal.New(maxDrawdownPct),
 		InitialCapital: decimal.New(10000),
+		state:          &tradeScanState{},
 	}
 }
 
@@ -22,6 +83,7 @@ func NewDrawdownProtectionRuleWithCapital(maxDrawdownPct float64, initialCapital
 	return &DrawdownProtectionRule{
 		MaxDrawdownPct: decimal.New(maxDrawdownPct),
 		InitialCapital: decimal.New(initialCapital),
+		state:          &tradeScanState{},
 	}
 }
 
@@ -33,12 +95,38 @@ func (dpr *DrawdownProtectionRule) IsSatisfied(index int, record *TradingRecord)
 	peakBalance := dpr.InitialCapital
 	currentBalance := dpr.InitialCapital
 
-	for _, trade := range record.Trades {
-		if trade.IsClosed() {
-			pnl := positionPnL(trade)
-			currentBalance = currentBalance.Add(pnl)
-			if currentBalance.GT(peakBalance) {
-				peakBalance = currentBalance
+	if dpr.state != nil {
+		st := dpr.state
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if st.record != record || st.capital.Cmp(dpr.InitialCapital) != 0 || !st.prefixValid(record.Trades) {
+			st.resetProcessed()
+			st.record = record
+			st.capital = dpr.InitialCapital
+			st.balance = dpr.InitialCapital
+			st.peak = dpr.InitialCapital
+		}
+		for i := st.processed; i < len(record.Trades); i++ {
+			trade := record.Trades[i]
+			st.remember(trade)
+			st.processed++
+			if trade.IsClosed() {
+				st.balance = st.balance.Add(positionPnL(trade))
+				if st.balance.GT(st.peak) {
+					st.peak = st.balance
+				}
+			}
+		}
+		peakBalance = st.peak
+		currentBalance = st.balance
+	} else {
+		for _, trade := range record.Trades {
+			if trade.IsClosed() {
+				pnl := positionPnL(trade)
+				currentBalance = currentBalance.Add(pnl)
+				if currentBalance.GT(peakBalance) {
+					peakBalance = currentBalance
+				}
 			}
 		}
 	}
@@ -55,12 +143,14 @@ func (dpr *DrawdownProtectionRule) IsSatisfied(index int, record *TradingRecord)
 type MaxLossRule struct {
 	MaxLossPct     decimal.Decimal
 	InitialCapital decimal.Decimal
+	state          *tradeScanState
 }
 
 func NewMaxLossRule(maxLossPct float64) Rule {
 	return MaxLossRule{
 		MaxLossPct:     decimal.New(maxLossPct),
 		InitialCapital: decimal.New(10000),
+		state:          &tradeScanState{},
 	}
 }
 
@@ -68,6 +158,7 @@ func NewMaxLossRuleWithCapital(maxLossPct float64, initialCapital float64) Rule 
 	return MaxLossRule{
 		MaxLossPct:     decimal.New(maxLossPct),
 		InitialCapital: decimal.New(initialCapital),
+		state:          &tradeScanState{},
 	}
 }
 
@@ -77,10 +168,30 @@ func (mlr MaxLossRule) IsSatisfied(index int, record *TradingRecord) bool {
 	}
 
 	var totalPL decimal.Decimal
-	for _, trade := range record.Trades {
-		if trade.IsClosed() {
-			pnl := positionPnL(trade)
-			totalPL = totalPL.Add(pnl)
+	if mlr.state != nil {
+		st := mlr.state
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if st.record != record || !st.prefixValid(record.Trades) {
+			st.resetProcessed()
+			st.record = record
+			st.totalPL = decimal.ZERO
+		}
+		for i := st.processed; i < len(record.Trades); i++ {
+			trade := record.Trades[i]
+			st.remember(trade)
+			st.processed++
+			if trade.IsClosed() {
+				st.totalPL = st.totalPL.Add(positionPnL(trade))
+			}
+		}
+		totalPL = st.totalPL
+	} else {
+		for _, trade := range record.Trades {
+			if trade.IsClosed() {
+				pnl := positionPnL(trade)
+				totalPL = totalPL.Add(pnl)
+			}
 		}
 	}
 
@@ -109,29 +220,38 @@ func (dllr DailyLossLimitRule) IsSatisfied(index int, record *TradingRecord) boo
 		return false
 	}
 
+	// Single pass maintaining the PnL of the latest-exit day seen so far:
+	// a trade on a later day than every previous exit resets the running
+	// sum, a trade on the current latest day adds to it, and a trade on
+	// any earlier day is ignored (it can never become the latest day).
+	// Zero exit times count only while no timed exit has been seen,
+	// matching the two-pass semantics (all-zero exits: every closed
+	// trade counts; otherwise zero-exit trades are excluded).
 	var latestExit time.Time
-	for _, trade := range record.Trades {
-		if trade == nil || !trade.IsClosed() {
-			continue
-		}
-		exitTime := trade.ExitOrder().ExecutionTime
-		if !exitTime.IsZero() && (latestExit.IsZero() || exitTime.After(latestExit)) {
-			latestExit = exitTime
-		}
-	}
-
 	var sessionPL decimal.Decimal
 	for _, trade := range record.Trades {
 		if trade == nil || !trade.IsClosed() {
 			continue
 		}
-		if !latestExit.IsZero() {
-			exitTime := trade.ExitOrder().ExecutionTime
-			if exitTime.IsZero() || !sameCalendarDay(exitTime, latestExit) {
-				continue
+		exitTime := trade.ExitOrder().ExecutionTime
+		if exitTime.IsZero() {
+			if latestExit.IsZero() {
+				sessionPL = sessionPL.Add(positionPnL(trade))
 			}
+			continue
 		}
-		sessionPL = sessionPL.Add(positionPnL(trade))
+		if latestExit.IsZero() || exitTime.After(latestExit) {
+			if latestExit.IsZero() || !sameCalendarDay(exitTime, latestExit) {
+				sessionPL = positionPnL(trade)
+			} else {
+				sessionPL = sessionPL.Add(positionPnL(trade))
+			}
+			latestExit = exitTime
+			continue
+		}
+		if sameCalendarDay(exitTime, latestExit) {
+			sessionPL = sessionPL.Add(positionPnL(trade))
+		}
 	}
 
 	return sessionPL.LTE(dllr.MaxDailyLoss.Neg())
@@ -245,4 +365,11 @@ func (per PortfolioExposureRule) IsSatisfied(index int, record *TradingRecord) b
 
 func (mlr *MaxLossRule) Reset() {
 	mlr.InitialCapital = decimal.New(10000)
+	if mlr.state != nil {
+		mlr.state.mu.Lock()
+		mlr.state.resetProcessed()
+		mlr.state.record = nil
+		mlr.state.totalPL = decimal.ZERO
+		mlr.state.mu.Unlock()
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/irfndi/goflux/pkg/decimal"
@@ -44,10 +45,52 @@ func LoadCSV(reader io.Reader, config CSVConfig) (*TimeSeries, error) {
 		return nil, err
 	}
 
-	csvReader := csv.NewReader(reader)
+	// For inputs up to maxFastCSVBytes we materialize the data so unquoted
+	// CSV can use the fast scanner below. Larger inputs stream through
+	// encoding/csv instead, bounding memory regardless of input size.
+	// Any '"' in buffered data (quoted fields, bare-quote errors,
+	// multiline quoted records) delegates to encoding/csv over the
+	// buffered bytes, preserving its semantics and errors exactly.
+	const maxFastCSVBytes = 32 << 20
+	var nextRecord func() ([]string, error)
+	if lr, ok := reader.(interface{ Len() int }); ok && lr.Len() > maxFastCSVBytes {
+		csvReader := csv.NewReader(reader)
+		csvReader.ReuseRecord = true
+		nextRecord = csvReader.Read
+	}
+	if nextRecord == nil {
+		var input bytes.Buffer
+		if lr, ok := reader.(interface{ Len() int }); ok {
+			if hint := lr.Len(); hint > 0 {
+				if hint > maxFastCSVBytes {
+					hint = maxFastCSVBytes
+				}
+				input.Grow(hint)
+			}
+		}
+		_, readErr := input.ReadFrom(io.LimitReader(reader, maxFastCSVBytes+1))
+		data := input.Bytes()
+		if readErr != nil {
+			if config.HasHeader {
+				return nil, fmt.Errorf("error reading CSV header: %w", readErr)
+			}
+			return nil, fmt.Errorf("error reading CSV record on row 1: %w", readErr)
+		}
+		if len(data) > maxFastCSVBytes {
+			csvReader := csv.NewReader(io.MultiReader(bytes.NewReader(data), reader))
+			csvReader.ReuseRecord = true
+			nextRecord = csvReader.Read
+		} else if bytes.IndexByte(data, '"') >= 0 {
+			csvReader := csv.NewReader(bytes.NewReader(data))
+			csvReader.ReuseRecord = true
+			nextRecord = csvReader.Read
+		} else {
+			source := &fastCSVSource{data: string(data)}
+			nextRecord = source.readRecord
+		}
+	}
 	if config.HasHeader {
-		_, err := csvReader.Read() // Skip header
-		if err != nil {
+		if _, err := nextRecord(); err != nil { // Skip header
 			return nil, fmt.Errorf("error reading CSV header: %w", err)
 		}
 	}
@@ -57,57 +100,78 @@ func LoadCSV(reader io.Reader, config CSVConfig) (*TimeSeries, error) {
 	if config.HasHeader {
 		rowNumber++
 	}
+	requiredFields := config.maxIndex() + 1
+	useFastTime := config.TimeFormat == time.RFC3339
 	for {
-		record, err := csvReader.Read()
+		record, err := nextRecord()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, fmt.Errorf("error reading CSV record on row %d: %w", rowNumber, err)
 		}
-		if required := config.maxIndex(); required >= len(record) {
-			return nil, fmt.Errorf("CSV row %d has %d fields; index %d is out of range", rowNumber, len(record), required)
+		if requiredFields > len(record) {
+			return nil, fmt.Errorf("CSV row %d has %d fields; index %d is out of range", rowNumber, len(record), requiredFields-1)
 		}
 
-		t, err := time.Parse(config.TimeFormat, record[config.TimeIndex])
-		if err != nil {
-			return nil, fmt.Errorf("error parsing time on row %d: %w", rowNumber, err)
-		}
-
-		// Calculate duration if possible, otherwise assume 1 min or similar?
-		// Better to let user specify or infer from first two candles.
-		// For now, we'll use a fixed duration of 0 and let users use resample or fix it later.
-		// Actually, NewTimePeriod needs a duration.
-
-		candle := NewCandle(NewTimePeriod(t, 0)) // Initial duration 0
-		var parseDecimal = func(label string, index int) (decimal.Decimal, error) {
-			value, parseErr := decimal.NewFromStringWithError(record[index])
-			if parseErr != nil {
-				return decimal.ZERO, fmt.Errorf("error parsing %s on row %d: %w", label, rowNumber, parseErr)
+		timeValue := record[config.TimeIndex]
+		var t time.Time
+		if useFastTime {
+			if ft, ok := parseRFC3339Fast(timeValue); ok {
+				t = ft
+			} else {
+				// Anything outside the strict fast-path subset (comma
+				// fractional seconds are handled inside the fast path,
+				// offset hours of 24, single-digit hours, malformed
+				// strings, ...) is delegated to time.Parse so that
+				// acceptance and error values match the standard
+				// library exactly.
+				var parseErr error
+				t, parseErr = time.Parse(config.TimeFormat, timeValue)
+				if parseErr != nil {
+					return nil, fmt.Errorf("error parsing time on row %d: %w", rowNumber, parseErr)
+				}
 			}
-			return value, nil
+		} else {
+			var parseErr error
+			t, parseErr = time.Parse(config.TimeFormat, timeValue)
+			if parseErr != nil {
+				return nil, fmt.Errorf("error parsing time on row %d: %w", rowNumber, parseErr)
+			}
 		}
-		if candle.OpenPrice, err = parseDecimal("open", config.OpenIndex); err != nil {
+
+		// Period End initially equals Start (duration fixed up below);
+		// constructing it directly avoids a no-op Start.Add(0) per row.
+		candle := NewCandle(TimePeriod{Start: t, End: t})
+		if candle.OpenPrice, err = parseCSVDecimal("open", record[config.OpenIndex], rowNumber); err != nil {
 			return nil, err
 		}
-		if candle.MaxPrice, err = parseDecimal("high", config.HighIndex); err != nil {
+		if candle.MaxPrice, err = parseCSVDecimal("high", record[config.HighIndex], rowNumber); err != nil {
 			return nil, err
 		}
-		if candle.MinPrice, err = parseDecimal("low", config.LowIndex); err != nil {
+		if candle.MinPrice, err = parseCSVDecimal("low", record[config.LowIndex], rowNumber); err != nil {
 			return nil, err
 		}
-		if candle.ClosePrice, err = parseDecimal("close", config.CloseIndex); err != nil {
+		if candle.ClosePrice, err = parseCSVDecimal("close", record[config.CloseIndex], rowNumber); err != nil {
 			return nil, err
 		}
 		if config.VolumeIndex >= 0 && config.VolumeIndex < len(record) {
-			if candle.Volume, err = parseDecimal("volume", config.VolumeIndex); err != nil {
+			if candle.Volume, err = parseCSVDecimal("volume", record[config.VolumeIndex], rowNumber); err != nil {
 				return nil, err
 			}
 		}
 
-		if err := ts.AddCandleErr(candle); err != nil {
-			return nil, fmt.Errorf("error adding CSV row %d: %w", rowNumber, err)
+		// ts is not published yet, so append directly instead of taking
+		// AddCandleErr's lock per row. The ordering rule and error text
+		// replicate AddCandleErr exactly.
+		if n := len(ts.Candles); n > 0 {
+			last := ts.Candles[n-1]
+			if candle.Period.Since(last.Period) < 0 {
+				return nil, fmt.Errorf("error adding CSV row %d: %w", rowNumber,
+					fmt.Errorf("candle period (%v) is not after last candle period (%v)", candle.Period, last.Period))
+			}
 		}
+		ts.Candles = append(ts.Candles, candle)
 		rowNumber++
 	}
 
@@ -117,17 +181,254 @@ func LoadCSV(reader io.Reader, config CSVConfig) (*TimeSeries, error) {
 
 // fixDurations sets each candle's period end from the first interval
 // (1 minute for a single candle), matching historic loader behavior.
+// Callers pass a still-private series, so candles are indexed directly.
 func fixDurations(ts *TimeSeries) {
-	if ts.Length() >= 2 {
-		d := ts.GetCandle(1).Period.Start.Sub(ts.GetCandle(0).Period.Start)
-		for i := 0; i < ts.Length(); i++ {
-			candle := ts.GetCandle(i)
+	if len(ts.Candles) >= 2 {
+		d := ts.Candles[1].Period.Start.Sub(ts.Candles[0].Period.Start)
+		for _, candle := range ts.Candles {
 			candle.Period.End = candle.Period.Start.Add(d)
 		}
-	} else if ts.Length() == 1 {
-		candle := ts.GetCandle(0)
-		candle.Period.End = candle.Period.Start.Add(time.Minute)
+	} else if len(ts.Candles) == 1 {
+		ts.Candles[0].Period.End = ts.Candles[0].Period.Start.Add(time.Minute)
 	}
+}
+
+// fastCSVSource scans unquoted CSV records (no '"' anywhere in the
+// input; LoadCSV delegates quoted inputs to encoding/csv). It
+// replicates the encoding/csv behaviors LoadCSV relies on: records
+// split on '\n' with a trailing '\r' dropped (covering "\r\n" and a
+// trailing '\r' at EOF), empty lines skipped, and the first record
+// fixing the expected field count with csv.ErrFieldCount errors
+// (physical 1-based line numbers) thereafter. The returned slice is
+// reused across calls, like csv.Reader with ReuseRecord.
+type fastCSVSource struct {
+	data     string
+	pos      int
+	line     int // count of physical lines consumed so far
+	expected int
+	fields   []string
+}
+
+func (s *fastCSVSource) readRecord() ([]string, error) {
+	for s.pos < len(s.data) {
+		recLine := s.line + 1
+		rest := s.data[s.pos:]
+		var line string
+		if i := strings.IndexByte(rest, '\n'); i >= 0 {
+			line = rest[:i]
+			s.pos += i + 1
+		} else {
+			line = rest
+			s.pos = len(s.data)
+		}
+		s.line++
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue // Skip empty lines, like encoding/csv.
+		}
+		s.fields = s.fields[:0]
+		start := 0
+		for {
+			i := strings.IndexByte(line[start:], ',')
+			if i < 0 {
+				s.fields = append(s.fields, line[start:])
+				break
+			}
+			s.fields = append(s.fields, line[start:start+i])
+			start += i + 1
+		}
+		if s.expected == 0 {
+			s.expected = len(s.fields)
+		} else if len(s.fields) != s.expected {
+			return s.fields, &csv.ParseError{
+				StartLine: recLine,
+				Line:      recLine,
+				Column:    1,
+				Err:       csv.ErrFieldCount,
+			}
+		}
+		return s.fields, nil
+	}
+	return nil, io.EOF
+}
+
+func parseCSVDecimal(label, value string, rowNumber int) (decimal.Decimal, error) {
+	parsed, err := decimal.NewFromStringWithError(value)
+	if err != nil {
+		return decimal.ZERO, fmt.Errorf("error parsing %s on row %d: %w", label, rowNumber, err)
+	}
+	return parsed, nil
+}
+
+// parseRFC3339Fast parses the strict RFC3339 subset accepted by
+// time.Parse's internal fast path (two-digit fields, '.' or ','
+// fractional seconds truncated to nanoseconds beyond nine digits,
+// 'Z' or a ±hh:mm offset with hour <= 23 and minute <= 59), without
+// allocating. It returns ok=false for anything outside that subset;
+// callers must fall back to time.Parse, which produces the canonical
+// result or error for those inputs (e.g. offset "+24:00", "+00:60",
+// single-digit hours, malformed strings, and any numeric offset that
+// matches time.Local at the parsed instant — stdlib's local-zone match
+// behavior changed in Go 1.23, so that case always delegates).
+func parseRFC3339Fast(s string) (time.Time, bool) {
+	if len(s) < len("2006-01-02T15:04:05Z") {
+		return time.Time{}, false
+	}
+	if s[4] != '-' || s[7] != '-' || s[10] != 'T' || s[13] != ':' || s[16] != ':' {
+		return time.Time{}, false
+	}
+	d0 := s[0] - '0'
+	d1 := s[1] - '0'
+	d2 := s[2] - '0'
+	d3 := s[3] - '0'
+	if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 {
+		return time.Time{}, false
+	}
+	year := int(d0)*1000 + int(d1)*100 + int(d2)*10 + int(d3)
+
+	month, ok := twoDigitAt(s, 5)
+	if !ok || month < 1 || month > 12 {
+		return time.Time{}, false
+	}
+	day, ok := twoDigitAt(s, 8)
+	if !ok || day < 1 {
+		return time.Time{}, false
+	}
+	limit := daysInMonthFast[month-1]
+	if month == 2 && year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+		limit = 29
+	}
+	if day > limit {
+		return time.Time{}, false
+	}
+	hour, ok := twoDigitAt(s, 11)
+	if !ok || hour > 23 {
+		return time.Time{}, false
+	}
+	minute, ok := twoDigitAt(s, 14)
+	if !ok || minute > 59 {
+		return time.Time{}, false
+	}
+	sec, ok := twoDigitAt(s, 17)
+	if !ok || sec > 59 {
+		return time.Time{}, false
+	}
+
+	i := 19
+	nsec := 0
+	if i < len(s) && (s[i] == '.' || s[i] == ',') {
+		if i+1 >= len(s) || s[i+1]-'0' > 9 {
+			return time.Time{}, false
+		}
+		j := i + 1
+		digits := 0
+		for j < len(s) {
+			d := s[j] - '0'
+			if d > 9 {
+				break
+			}
+			if digits < 9 {
+				nsec = nsec*10 + int(d)
+			}
+			digits++
+			j++
+		}
+		if digits < 9 {
+			nsec *= pow10Fast[9-digits]
+		}
+		i = j
+	}
+
+	unixSec := daysFromCivilFast(year, month, day)*86400 +
+		int64(hour)*3600 + int64(minute)*60 + int64(sec)
+
+	rest := s[i:]
+	if len(rest) == 1 && rest[0] == 'Z' {
+		return time.Unix(unixSec, int64(nsec)).UTC(), true
+	}
+	if len(rest) != len("-07:00") || (rest[0] != '+' && rest[0] != '-') || rest[3] != ':' {
+		return time.Time{}, false
+	}
+	offHour, ok := twoDigitAt(rest, 1)
+	if !ok || offHour > 23 {
+		return time.Time{}, false
+	}
+	offMin, ok := twoDigitAt(rest, 4)
+	if !ok || offMin > 59 {
+		return time.Time{}, false
+	}
+	zoneOffset := (offHour*60 + offMin) * 60
+	if rest[0] == '-' {
+		zoneOffset = -zoneOffset
+	}
+	t := time.Unix(unixSec-int64(zoneOffset), int64(nsec))
+	// t is already in time.Local (time.Unix semantics). When the parsed
+	// offset matches the local offset at this instant, delegate to
+	// time.Parse: Go versions differ on whether the result is Local or
+	// an unnamed fixed zone, and only the stdlib of the running version
+	// can match itself. Non-matching offsets behave identically across
+	// versions (unnamed fixed zone) and stay on the fast path.
+	if _, localOffset := t.Zone(); localOffset == zoneOffset {
+		return time.Time{}, false
+	}
+	return t.In(fixedZoneForOffset(zoneOffset)), true
+}
+
+// daysFromCivilFast returns days since 1970-01-01 for a valid
+// proleptic Gregorian date (Hinnant's algorithm). Callers must have
+// validated month/day ranges, including leap years.
+func daysFromCivilFast(y, m, d int) int64 {
+	yy := y
+	if m <= 2 {
+		yy--
+	}
+	era := yy / 400
+	if yy%400 != 0 && yy < 0 {
+		era--
+	}
+	yoe := yy - era*400
+	mp := m - 3
+	if m <= 2 {
+		mp = m + 9
+	}
+	doy := (153*mp+2)/5 + d - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return int64(era)*146097 + int64(doe) - 719468
+}
+
+// fixedZoneCache shares one immutable *time.Location per distinct
+// numeric offset (minutes in [-1439, 1439]) instead of allocating a
+// new FixedZone per parsed timestamp like time.Parse does. Location
+// values are safe to share (time.UTC/time.Local are shared likewise)
+// and Zone()/String() results are unchanged.
+var fixedZoneCache [2879]atomic.Pointer[time.Location]
+
+func fixedZoneForOffset(zoneOffset int) *time.Location {
+	idx := zoneOffset/60 + 1439
+	if idx < 0 || idx >= len(fixedZoneCache) {
+		return time.FixedZone("", zoneOffset)
+	}
+	if loc := fixedZoneCache[idx].Load(); loc != nil {
+		return loc
+	}
+	loc := time.FixedZone("", zoneOffset)
+	if fixedZoneCache[idx].CompareAndSwap(nil, loc) {
+		return loc
+	}
+	return fixedZoneCache[idx].Load()
+}
+
+var daysInMonthFast = [12]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+
+var pow10Fast = [10]int{1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000}
+
+func twoDigitAt(s string, i int) (int, bool) {
+	d1 := s[i] - '0'
+	d2 := s[i+1] - '0'
+	if d1 > 9 || d2 > 9 {
+		return 0, false
+	}
+	return int(d1)*10 + int(d2), true
 }
 
 // JSONCandle represents a single candle in JSON format
@@ -177,22 +478,45 @@ func loadJSONLegacy(data []byte, timeFormat string) (*TimeSeries, error) {
 	}
 
 	ts := NewTimeSeries()
+	ts.Candles = make([]*Candle, 0, len(jsonCandles))
+	useFastTime := timeFormat == time.RFC3339
 	for _, jc := range jsonCandles {
-		t, err := time.Parse(timeFormat, jc.Time)
-		if err != nil {
-			return nil, fmt.Errorf("error parsing time %s: %w", jc.Time, err)
+		var t time.Time
+		if useFastTime {
+			if ft, ok := parseRFC3339Fast(jc.Time); ok {
+				t = ft
+			} else {
+				var parseErr error
+				t, parseErr = time.Parse(timeFormat, jc.Time)
+				if parseErr != nil {
+					return nil, fmt.Errorf("error parsing time %s: %w", jc.Time, parseErr)
+				}
+			}
+		} else {
+			var parseErr error
+			t, parseErr = time.Parse(timeFormat, jc.Time)
+			if parseErr != nil {
+				return nil, fmt.Errorf("error parsing time %s: %w", jc.Time, parseErr)
+			}
 		}
 
-		candle := NewCandle(NewTimePeriod(t, 0))
+		candle := NewCandle(TimePeriod{Start: t, End: t})
 		candle.OpenPrice = decimal.New(jc.Open)
 		candle.MaxPrice = decimal.New(jc.High)
 		candle.MinPrice = decimal.New(jc.Low)
 		candle.ClosePrice = decimal.New(jc.Close)
 		candle.Volume = decimal.New(jc.Volume)
 
-		if err := ts.AddCandleErr(candle); err != nil {
-			return nil, fmt.Errorf("error adding JSON candle %q: %w", jc.Time, err)
+		// ts is not published yet; replicate AddCandleErr's ordering
+		// rule and error text without taking its lock per candle.
+		if n := len(ts.Candles); n > 0 {
+			last := ts.Candles[n-1]
+			if candle.Period.Since(last.Period) < 0 {
+				return nil, fmt.Errorf("error adding JSON candle %q: %w", jc.Time,
+					fmt.Errorf("candle period (%v) is not after last candle period (%v)", candle.Period, last.Period))
+			}
 		}
+		ts.Candles = append(ts.Candles, candle)
 	}
 
 	fixDurations(ts)

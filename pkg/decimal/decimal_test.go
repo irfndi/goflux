@@ -3,6 +3,7 @@ package decimal
 import (
 	"encoding/json"
 	"math"
+	"math/big"
 	"testing"
 )
 
@@ -88,7 +89,8 @@ func TestNewFromString(t *testing.T) {
 func TestNewFromBigFloat(t *testing.T) {
 	f := math.Pi
 	d := New(f)
-	d2 := NewFromBigFloat(d.val)
+	bf := new(big.Float).SetFloat64(f)
+	d2 := NewFromBigFloat(bf)
 	if d.Float() != d2.Float() {
 		t.Errorf("NewFromBigFloat() = %v, want %v", d2.Float(), d.Float())
 	}

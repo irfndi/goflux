@@ -2,9 +2,9 @@
 
 # Pinned tool versions. Keep in sync with GOLANGCI_LINT_VERSION in
 # .github/workflows/ci.yml and the installs in .github/workflows/release.yml.
-GOLANGCI_LINT_VERSION ?= v2.12.2
-GOIMPORTS_VERSION ?= v0.35.0
-DEADCODE_VERSION ?= v0.35.0
+GOLANGCI_LINT_VERSION ?= v2.16.0
+GOIMPORTS_VERSION ?= v0.54.0
+DEADCODE_VERSION ?= v0.54.0
 FUZZTIME ?= 10s
 
 # Find all Go files

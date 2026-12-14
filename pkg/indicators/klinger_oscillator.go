@@ -1,6 +1,8 @@
 package indicators
 
 import (
+	"sync"
+
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 )
@@ -32,6 +34,7 @@ func (k *kvoIndicator) Calculate(index int) decimal.Decimal {
 
 type vfIndicator struct {
 	Indicator
+	mu        sync.Mutex
 	series    *series.TimeSeries
 	cache     []decimal.Decimal
 	prevCM    decimal.Decimal
@@ -43,6 +46,9 @@ func (v *vfIndicator) Calculate(index int) decimal.Decimal {
 	if v == nil || v.series == nil || index <= 0 || index >= len(v.series.Candles) {
 		return decimal.ZERO
 	}
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
 
 	if index < len(v.cache) {
 		return v.cache[index]

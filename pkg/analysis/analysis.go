@@ -1,14 +1,14 @@
 package analysis
 
 import (
-	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 	"github.com/irfndi/goflux/pkg/trading"
-) //lint:file-ignore S1038 prefer Fprintln
+)
 
 // Analysis is an interface that describes a methodology for taking a trading.TradingRecord as input,
 // and giving back some float value that describes it's performance with respect to that methodology.
@@ -67,18 +67,49 @@ type LogTradesAnalysis struct {
 
 // Analyze logs trades to provided io.Writer
 func (lta LogTradesAnalysis) Analyze(record *trading.TradingRecord) float64 {
-	logOrder := func(trade *trading.Position) {
+	// Build each trade's three lines in a reused strings.Builder and write
+	// them in one call: the emitted bytes are identical to the previous
+	// per-line fmt.Fprintf calls, without their per-call formatting
+	// allocations.
+	var sb strings.Builder
+	for _, trade := range record.Trades {
+		if !trade.IsClosed() {
+			continue
+		}
+		entry := trade.EntranceOrder()
+		exit := trade.ExitOrder()
+
 		entrySide := "buy"
-		if trade.EntranceOrder().Side == trading.SELL {
+		if entry.Side == trading.SELL {
 			entrySide = "sell"
 		}
 		exitSide := "sell"
-		if trade.ExitOrder().Side == trading.BUY {
+		if exit.Side == trading.BUY {
 			exitSide = "buy"
 		}
 
-		_, _ = fmt.Fprintf(lta.Writer, "%s - enter with %s %s (%s @ $%s)\n", trade.EntranceOrder().ExecutionTime.UTC().Format(time.RFC822), entrySide, trade.EntranceOrder().Security, trade.EntranceOrder().Amount, trade.EntranceOrder().Price)
-		_, _ = fmt.Fprintf(lta.Writer, "%s - exit with %s %s (%s @ $%s)\n", trade.ExitOrder().ExecutionTime.UTC().Format(time.RFC822), exitSide, trade.ExitOrder().Security, trade.ExitOrder().Amount, trade.ExitOrder().Price)
+		sb.Reset()
+		sb.WriteString(entry.ExecutionTime.UTC().Format(time.RFC822))
+		sb.WriteString(" - enter with ")
+		sb.WriteString(entrySide)
+		sb.WriteByte(' ')
+		sb.WriteString(entry.Security)
+		sb.WriteString(" (")
+		sb.WriteString(entry.Amount.String())
+		sb.WriteString(" @ $")
+		sb.WriteString(entry.Price.String())
+		sb.WriteString(")\n")
+
+		sb.WriteString(exit.ExecutionTime.UTC().Format(time.RFC822))
+		sb.WriteString(" - exit with ")
+		sb.WriteString(exitSide)
+		sb.WriteByte(' ')
+		sb.WriteString(exit.Security)
+		sb.WriteString(" (")
+		sb.WriteString(exit.Amount.String())
+		sb.WriteString(" @ $")
+		sb.WriteString(exit.Price.String())
+		sb.WriteString(")\n")
 
 		var profit decimal.Decimal
 		if trade.IsLong() {
@@ -86,13 +117,11 @@ func (lta LogTradesAnalysis) Analyze(record *trading.TradingRecord) float64 {
 		} else if trade.IsShort() {
 			profit = trade.CostBasis().Sub(trade.ExitValue())
 		}
-		_, _ = fmt.Fprintf(lta.Writer, "Profit: $%s\n", profit)
-	}
+		sb.WriteString("Profit: $")
+		sb.WriteString(profit.String())
+		sb.WriteByte('\n')
 
-	for _, trade := range record.Trades {
-		if trade.IsClosed() {
-			logOrder(trade)
-		}
+		_, _ = io.WriteString(lta.Writer, sb.String())
 	}
 	return 0.0
 }
@@ -143,15 +172,16 @@ func (pta ProfitableTradesAnalysis) Analyze(record *trading.TradingRecord) float
 			costBasis := trade.CostBasis()
 			exitValue := trade.ExitValue()
 
-			var profit decimal.Decimal
+			// Profit > 0 without materializing the difference: long profit
+			// is exit-cost, short profit is cost-exit.
 			if trade.IsLong() {
-				profit = exitValue.Sub(costBasis)
+				if exitValue.GT(costBasis) {
+					profitableTrades++
+				}
 			} else if trade.IsShort() {
-				profit = costBasis.Sub(exitValue)
-			}
-
-			if profit.GT(decimal.ZERO) {
-				profitableTrades++
+				if costBasis.GT(exitValue) {
+					profitableTrades++
+				}
 			}
 		}
 	}
@@ -189,20 +219,12 @@ func (baha BuyAndHoldAnalysis) Analyze(record *trading.TradingRecord) float64 {
 		return 0
 	}
 
-	openOrder := trading.Order{
-		Side:   trading.BUY,
-		Amount: decimal.New(baha.StartingMoney).Div(baha.TimeSeries.Candles[0].ClosePrice),
-		Price:  baha.TimeSeries.Candles[0].ClosePrice,
-	}
+	// Same arithmetic the previous Position-based computation performed
+	// (amount bought at the first close, sold at the last close), without
+	// constructing the intermediate orders and position.
+	firstClose := baha.TimeSeries.Candles[0].ClosePrice
+	lastClose := baha.TimeSeries.Candles[len(baha.TimeSeries.Candles)-1].ClosePrice
+	amount := decimal.New(baha.StartingMoney).Div(firstClose)
 
-	closeOrder := trading.Order{
-		Side:   trading.SELL,
-		Amount: openOrder.Amount,
-		Price:  baha.TimeSeries.Candles[len(baha.TimeSeries.Candles)-1].ClosePrice,
-	}
-
-	pos := trading.NewPosition(openOrder)
-	pos.Exit(closeOrder)
-
-	return pos.ExitValue().Sub(pos.CostBasis()).Float()
+	return amount.Mul(lastClose).Sub(amount.Mul(firstClose)).Float()
 }

@@ -32,7 +32,12 @@ func NewMAMAIndicator(indicator Indicator, fastLimit, slowLimit float64) Indicat
 }
 
 func (m *mamaIndicator) Calculate(index int) decimal.Decimal {
-	m.compute(index)
+	if index < 0 {
+		return decimal.ZERO
+	}
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	m.computeLocked(index)
 	return m.results[index].mama
 }
 
@@ -48,14 +53,18 @@ type famaIndicator struct {
 }
 
 func (f *famaIndicator) Calculate(index int) decimal.Decimal {
-	f.mama.compute(index)
+	if index < 0 {
+		return decimal.ZERO
+	}
+	f.mama.cacheMu.Lock()
+	defer f.mama.cacheMu.Unlock()
+	f.mama.computeLocked(index)
 	return f.mama.results[index].fama
 }
 
-func (m *mamaIndicator) compute(index int) {
-	m.cacheMu.Lock()
-	defer m.cacheMu.Unlock()
-
+// computeLocked fills m.results up to index. It must be called with
+// m.cacheMu held for writing; it does not acquire the lock itself.
+func (m *mamaIndicator) computeLocked(index int) {
 	if index < len(m.results) {
 		return
 	}

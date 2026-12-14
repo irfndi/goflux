@@ -1,6 +1,8 @@
 package indicators
 
 import (
+	"sync"
+
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 	"github.com/irfndi/goflux/pkg/telemetry"
@@ -176,12 +178,22 @@ type pivotPointBase struct {
 	series *series.TimeSeries
 	calc   pivotPointCalculator
 	cache  map[int]pivotPointValues
+	mu     sync.RWMutex
 }
 
 func (b *pivotPointBase) getValues(index int) pivotPointValues {
 	if b == nil || b.series == nil || index <= 0 || index >= len(b.series.Candles) {
 		return pivotPointValues{}
 	}
+	b.mu.RLock()
+	if v, ok := b.cache[index]; ok {
+		b.mu.RUnlock()
+		return v
+	}
+	b.mu.RUnlock()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if v, ok := b.cache[index]; ok {
 		return v
 	}

@@ -169,6 +169,28 @@ func (ts *TimeSeries) HighLow(start, end int) (highest, lowest decimal.Decimal, 
 	return highLowUnsafe(ts.Candles[start:end])
 }
 
+// HighLowRange returns the highest high and lowest low over the most
+// recent min(window, end) candles in [0, end) — i.e. the range ending at
+// index end-1 with the given lookback — read under one lock, without
+// allocating a candle slice. It reports ok=false when window exceeds
+// maxWindow so callers with incremental (deque) state can decide between
+// a direct scan for single-shot queries and their rolling structure.
+func (ts *TimeSeries) HighLowRange(end, window, maxWindow int) (highest, lowest decimal.Decimal, ok bool) {
+	if ts == nil {
+		return decimal.ZERO, decimal.ZERO, false
+	}
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	if end <= 0 || end > len(ts.Candles) || window < 1 || window > maxWindow {
+		return decimal.ZERO, decimal.ZERO, false
+	}
+	start := end - window
+	if start < 0 {
+		start = 0
+	}
+	return highLowUnsafe(ts.Candles[start:end])
+}
+
 // HighLowClose returns the highest high, lowest low, and closing price of the
 // final candle in [start, end). All values are read under one lock.
 func (ts *TimeSeries) HighLowClose(start, end int) (highest, lowest, close decimal.Decimal, ok bool) {

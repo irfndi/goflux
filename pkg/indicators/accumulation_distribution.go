@@ -1,12 +1,15 @@
 package indicators
 
 import (
+	"sync"
+
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 )
 
 type adLineIndicator struct {
 	Indicator
+	mu     sync.Mutex
 	series *series.TimeSeries
 	cache  []decimal.Decimal
 }
@@ -24,6 +27,9 @@ func (adl *adLineIndicator) Calculate(index int) decimal.Decimal {
 	if adl == nil || adl.series == nil || index < 0 || index >= len(adl.series.Candles) {
 		return decimal.ZERO
 	}
+
+	adl.mu.Lock()
+	defer adl.mu.Unlock()
 
 	if index < len(adl.cache) {
 		return adl.cache[index]

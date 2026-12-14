@@ -46,7 +46,9 @@ func (sr *StrategyRegistry) Lookup(name string) (*NamedStrategy, bool) {
 }
 
 func (sr *StrategyRegistry) Instantiate(name string, ts *series.TimeSeries, params map[string]interface{}) (Strategy, error) {
-	strategy, ok := sr.Lookup(name)
+	// Direct map lookup: Lookup returns a pointer to a copy, which
+	// Instantiate does not need.
+	strategy, ok := sr.strategies[name]
 	if !ok {
 		return nil, fmt.Errorf("strategy %s not found", name)
 	}
@@ -161,8 +163,7 @@ func createBollingerStrategy(ts *series.TimeSeries, params map[string]interface{
 	stdDev := getParam(params, "stddev", 2.0)
 
 	closeInd := indicators.NewClosePriceIndicator(ts)
-	bbUpper := indicators.NewBollingerUpperBandIndicator(closeInd, period, stdDev)
-	bbLower := indicators.NewBollingerLowerBandIndicator(closeInd, period, stdDev)
+	bbUpper, bbLower := indicators.NewBollingerBandsIndicator(closeInd, period, stdDev)
 
 	entryRule := NewCrossUpIndicatorRule(bbLower, closeInd)
 	exitRule := NewCrossDownIndicatorRule(closeInd, bbUpper)

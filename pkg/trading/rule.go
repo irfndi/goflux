@@ -1,6 +1,7 @@
 package trading
 
 import (
+	"sync"
 	"time"
 
 	"github.com/irfndi/goflux/pkg/decimal"
@@ -157,6 +158,20 @@ func NewPercentChangeRule(indicator indicators.Indicator, percent float64) Rule 
 type FixedBarExitRule struct {
 	Series *series.TimeSeries
 	Bars   int
+
+	// state caches the resolved entry index across calls (shared via the
+	// pointer when the rule is copied by value). It is set by
+	// NewFixedBarExitRule; literal constructions without it fall back to
+	// the direct backward scan on every call.
+	state *fixedBarExitState
+}
+
+type fixedBarExitState struct {
+	mu         sync.Mutex
+	series     *series.TimeSeries
+	entryTime  time.Time
+	entryIndex int
+	valid      bool
 }
 
 // NewFixedBarExitRule returns a new rule that is satisfied when a position has been open for a specified number of bars.
@@ -164,7 +179,17 @@ func NewFixedBarExitRule(series *series.TimeSeries, bars int) Rule {
 	return FixedBarExitRule{
 		Series: series,
 		Bars:   bars,
+		state:  &fixedBarExitState{},
 	}
+}
+
+func (fbe FixedBarExitRule) findEntryIndex(index int, entryTime time.Time) int {
+	for i := index; i >= 0; i-- {
+		if candle := fbe.Series.GetCandle(i); candle != nil && candle.Period.End.Equal(entryTime) {
+			return i
+		}
+	}
+	return -1
 }
 
 func (fbe FixedBarExitRule) IsSatisfied(index int, record *TradingRecord) bool {
@@ -174,15 +199,34 @@ func (fbe FixedBarExitRule) IsSatisfied(index int, record *TradingRecord) bool {
 
 	pos := record.CurrentPosition()
 	entryTime := pos.EntranceOrder().ExecutionTime
-	entryIndex := -1
-	// Find entry index
-	for i := index; i >= 0; i-- {
-		if fbe.Series.GetCandle(i).Period.End.Equal(entryTime) {
-			entryIndex = i
-			break
+
+	if fbe.state != nil {
+		st := fbe.state
+		st.mu.Lock()
+		defer st.mu.Unlock()
+
+		// Reuse the cached entry index only when it still validates
+		// against the live series and the current entrance order.
+		if st.valid && st.series == fbe.Series && st.entryTime.Equal(entryTime) &&
+			st.entryIndex >= 0 && st.entryIndex <= index {
+			if candle := fbe.Series.GetCandle(st.entryIndex); candle != nil && candle.Period.End.Equal(entryTime) {
+				return index-st.entryIndex >= fbe.Bars
+			}
 		}
+
+		entryIndex := fbe.findEntryIndex(index, entryTime)
+		if entryIndex >= 0 {
+			st.series = fbe.Series
+			st.entryTime = entryTime
+			st.entryIndex = entryIndex
+			st.valid = true
+			return index-entryIndex >= fbe.Bars
+		}
+		st.valid = false
+		return false
 	}
 
+	entryIndex := fbe.findEntryIndex(index, entryTime)
 	if entryIndex == -1 {
 		return false
 	}

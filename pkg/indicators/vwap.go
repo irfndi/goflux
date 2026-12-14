@@ -1,6 +1,8 @@
 package indicators
 
 import (
+	"sync"
+
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 )
@@ -10,20 +12,26 @@ type vwapIndicator struct {
 	series       *series.TimeSeries
 	typicalPrice Indicator
 	volume       Indicator
-	cachePV      []decimal.Decimal
-	cacheV       []decimal.Decimal
+
+	// prefixPV[i] / prefixV[i] are the cumulative sums of typical-price x
+	// volume and of volume over [0, i], so Calculate is O(1) once the
+	// prefix up to index has been built. (Previously the prefix was
+	// re-summed from scratch on every call: O(n^2) for a full scan.)
+	mu       sync.Mutex
+	prefixPV []decimal.Decimal
+	prefixV  []decimal.Decimal
 }
 
 // NewVWAPIndicator returns an indicator that calculates the Volume Weighted Average Price.
 // This implementation is cumulative since the start of the time series.
-// https://www.investopedia.com/terms/v/vwap.asp
+// https://www.investopedia.com/terms/vwap.asp
 func NewVWAPIndicator(s *series.TimeSeries) Indicator {
 	return &vwapIndicator{
 		series:       s,
 		typicalPrice: NewTypicalPriceIndicator(s),
 		volume:       NewVolumeIndicator(s),
-		cachePV:      make([]decimal.Decimal, 0),
-		cacheV:       make([]decimal.Decimal, 0),
+		prefixPV:     make([]decimal.Decimal, 0),
+		prefixV:      make([]decimal.Decimal, 0),
 	}
 }
 
@@ -32,42 +40,31 @@ func (v *vwapIndicator) Calculate(index int) decimal.Decimal {
 		return decimal.ZERO
 	}
 
-	if index < len(v.cachePV) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if index >= len(v.prefixPV) {
 		sumPV := decimal.ZERO
 		sumV := decimal.ZERO
-		for i := 0; i <= index; i++ {
-			sumPV = sumPV.Add(v.cachePV[i])
-			sumV = sumV.Add(v.cacheV[i])
+		if n := len(v.prefixPV); n > 0 {
+			sumPV = v.prefixPV[n-1]
+			sumV = v.prefixV[n-1]
 		}
-		if sumV.IsZero() {
-			return decimal.ZERO
+		for i := len(v.prefixPV); i <= index; i++ {
+			tp := v.typicalPrice.Calculate(i)
+			vol := v.volume.Calculate(i)
+			sumPV = sumPV.Add(tp.Mul(vol))
+			sumV = sumV.Add(vol)
+			v.prefixPV = append(v.prefixPV, sumPV)
+			v.prefixV = append(v.prefixV, sumV)
 		}
-		return sumPV.Div(sumV)
 	}
 
-	// Efficiency: we should store the running sums instead of just individual PV and V
-	// But let's just implement the logic first.
-
-	start := len(v.cachePV)
-	for i := start; i <= index; i++ {
-		tp := v.typicalPrice.Calculate(i)
-		vol := v.volume.Calculate(i)
-		v.cachePV = append(v.cachePV, tp.Mul(vol))
-		v.cacheV = append(v.cacheV, vol)
-	}
-
-	sumPV := decimal.ZERO
-	sumV := decimal.ZERO
-	for i := 0; i <= index; i++ {
-		sumPV = sumPV.Add(v.cachePV[i])
-		sumV = sumV.Add(v.cacheV[i])
-	}
-
+	sumV := v.prefixV[index]
 	if sumV.IsZero() {
 		return decimal.ZERO
 	}
-
-	return sumPV.Div(sumV)
+	return v.prefixPV[index].Div(sumV)
 }
 
 type windowedVWAPIndicator struct {
@@ -76,6 +73,13 @@ type windowedVWAPIndicator struct {
 	typicalPrice Indicator
 	volume       Indicator
 	window       int
+
+	mu        sync.Mutex
+	winPV     *slidingWindow
+	winV      *slidingWindow
+	lastIndex int
+	has       bool
+	lastValue decimal.Decimal
 }
 
 // NewWindowedVWAPIndicator returns an indicator that calculates the VWAP over a fixed window.
@@ -88,25 +92,57 @@ func NewWindowedVWAPIndicator(s *series.TimeSeries, window int) Indicator {
 	}
 }
 
+func (v *windowedVWAPIndicator) pushPair(i int) {
+	tp := v.typicalPrice.Calculate(i)
+	vol := v.volume.Calculate(i)
+	pv := tp.Mul(vol)
+	v.winPV.pushBack(pv)
+	v.winV.pushBack(vol)
+}
+
+func (v *windowedVWAPIndicator) pushPairFront(i int) {
+	tp := v.typicalPrice.Calculate(i)
+	vol := v.volume.Calculate(i)
+	pv := tp.Mul(vol)
+	v.winPV.pushFront(pv)
+	v.winV.pushFront(vol)
+}
+
 func (v *windowedVWAPIndicator) Calculate(index int) decimal.Decimal {
 	if v == nil || v.series == nil || index < 0 || index >= len(v.series.Candles) || index < v.window-1 {
 		return decimal.ZERO
 	}
 
-	sumPV := decimal.ZERO
-	sumV := decimal.ZERO
+	v.mu.Lock()
+	defer v.mu.Unlock()
 
-	for i := 0; i < v.window; i++ {
-		idx := index - i
-		tp := v.typicalPrice.Calculate(idx)
-		vol := v.volume.Calculate(idx)
-		sumPV = sumPV.Add(tp.Mul(vol))
-		sumV = sumV.Add(vol)
+	if v.has && index == v.lastIndex {
+		return v.lastValue
+	}
+	if v.winPV == nil {
+		v.winPV = newSlidingWindow(v.window)
+		v.winV = newSlidingWindow(v.window)
 	}
 
-	if sumV.IsZero() {
-		return decimal.ZERO
+	switch {
+	case v.has && index == v.lastIndex+1:
+		v.pushPair(index)
+	case v.has && index == v.lastIndex-1 && v.winPV.count == v.window:
+		v.pushPairFront(index - v.window + 1)
+	default:
+		v.winPV.reset()
+		v.winV.reset()
+		for i := index - v.window + 1; i <= index; i++ {
+			v.pushPair(i)
+		}
 	}
 
-	return sumPV.Div(sumV)
+	v.lastIndex = index
+	v.has = true
+	if v.winV.sum.IsZero() {
+		v.lastValue = decimal.ZERO
+		return v.lastValue
+	}
+	v.lastValue = v.winPV.sum.Div(v.winV.sum)
+	return v.lastValue
 }

@@ -37,29 +37,43 @@ func (ps *PortfolioSimulator) SimulateLongOnly(s *series.TimeSeries, signals []i
 	equity := ps.InitialCapital
 	position := decimal.ZERO
 	trades := make([]Trade, 0)
-	equityCurve := make([]decimal.Decimal, s.Length())
+	// Read the candle slice directly (as Backtester.Run does): the series is
+	// not modified concurrently during simulation, so per-bar GetCandle /
+	// Length read locks are pure overhead.
+	candles := s.Candles
+	n := len(candles)
+	equityCurve := make([]decimal.Decimal, n)
+	numSignals := len(signals)
+
+	// Hoisted constants: Decimal values are immutable, so these are identical
+	// to recomputing them at every buy/sell.
+	buyFactor := decimal.ONE.Add(ps.Slippage)
+	sellFactor := decimal.ONE.Sub(ps.Slippage)
 
 	entryIndex := -1
 	entryPrice := decimal.ZERO
+	// entryPrice*position, cached at buy time (position is fixed while open).
+	entryCost := decimal.ZERO
 
-	for i := 0; i < s.Length(); i++ {
-		price := s.GetCandle(i).ClosePrice
+	for i := 0; i < n; i++ {
+		price := candles[i].ClosePrice
 		signal := 0
-		if i < len(signals) {
+		if i < numSignals {
 			signal = signals[i]
 		}
 
 		if position.IsZero() && signal == indicators.SignalBuy {
 			// Buy
-			entryPrice = price.Mul(decimal.ONE.Add(ps.Slippage))
+			entryPrice = price.Mul(buyFactor)
 			position = equity.Div(entryPrice)
+			entryCost = entryPrice.Mul(position)
 			// Apply fees
 			fee := equity.Mul(ps.Fees)
 			equity = equity.Sub(fee)
 			entryIndex = i
 		} else if position.IsPositive() && signal == indicators.SignalSell {
 			// Sell
-			exitPrice := price.Mul(decimal.ONE.Sub(ps.Slippage))
+			exitPrice := price.Mul(sellFactor)
 			profit := exitPrice.Sub(entryPrice).Mul(position)
 			fee := exitPrice.Mul(position).Mul(ps.Fees)
 			profit = profit.Sub(fee)
@@ -72,7 +86,7 @@ func (ps *PortfolioSimulator) SimulateLongOnly(s *series.TimeSeries, signals []i
 				Direction:     "long",
 				Quantity:      position,
 				Profit:        profit,
-				ProfitPercent: profit.Div(entryPrice.Mul(position)),
+				ProfitPercent: profit.Div(entryCost),
 				Duration:      i - entryIndex,
 			})
 
@@ -88,9 +102,9 @@ func (ps *PortfolioSimulator) SimulateLongOnly(s *series.TimeSeries, signals []i
 	}
 
 	if position.IsPositive() {
-		lastIndex := s.LastIndex()
-		lastPrice := s.GetCandle(lastIndex).ClosePrice
-		exitPrice := lastPrice.Mul(decimal.ONE.Sub(ps.Slippage))
+		lastIndex := n - 1
+		lastPrice := candles[lastIndex].ClosePrice
+		exitPrice := lastPrice.Mul(sellFactor)
 		profit := exitPrice.Sub(entryPrice).Mul(position)
 		fee := exitPrice.Mul(position).Mul(ps.Fees)
 		profit = profit.Sub(fee)
@@ -98,7 +112,7 @@ func (ps *PortfolioSimulator) SimulateLongOnly(s *series.TimeSeries, signals []i
 			EntryTime: entryIndex, EntryPrice: entryPrice,
 			ExitTime: lastIndex, ExitPrice: exitPrice,
 			Direction: "long", Quantity: position, Profit: profit,
-			ProfitPercent: profit.Div(entryPrice.Mul(position)), Duration: lastIndex - entryIndex,
+			ProfitPercent: profit.Div(entryCost), Duration: lastIndex - entryIndex,
 		})
 		equity = equity.Add(profit)
 		equityCurve[lastIndex] = equity

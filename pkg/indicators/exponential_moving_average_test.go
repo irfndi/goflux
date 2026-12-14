@@ -29,15 +29,18 @@ func TestExponentialMovingAverage(t *testing.T) {
 		testutils.IndicatorEquals(t, expectedValues, NewEMAIndicator(closePriceIndicator, 4))
 	})
 
-	t.Run("Expands Result Cache", func(t *testing.T) {
+	t.Run("Backward And Repeated Access", func(t *testing.T) {
 		closeIndicator := NewClosePriceIndicator(testutils.RandomTimeSeries(1001))
 		ema := NewEMAIndicator(closeIndicator, 20)
 
-		ema.Calculate(1000)
-
-		emaStruct, ok := ema.(cachedIndicator)
-		assert.True(t, ok)
-		assert.EqualValues(t, 1001, len(emaStruct.cache()))
+		last := ema.Calculate(1000)
+		// Repeated and backward queries must stay consistent with the
+		// forward-computed values (checkpoint-based recomputation).
+		assert.True(t, last.EQ(ema.Calculate(1000)))
+		prev := ema.Calculate(999)
+		seq := NewEMAIndicator(closeIndicator, 20)
+		assert.True(t, prev.EQ(seq.Calculate(999)))
+		assert.True(t, last.EQ(seq.Calculate(1000)))
 	})
 }
 

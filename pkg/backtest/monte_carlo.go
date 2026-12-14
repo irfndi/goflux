@@ -3,7 +3,7 @@ package backtest
 import (
 	"math"
 	"math/rand"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/irfndi/goflux/pkg/decimal"
@@ -96,32 +96,144 @@ func (mc *MonteCarloSimulator) Run(result BacktestResult) (*MCSimulationResult, 
 
 	ruinCount := 0
 
-	for i := 0; i < simulations; i++ {
-		simTrades := mc.generateSimulatedTrades(result.Trades)
-		equityCurve := mc.buildEquityCurve(simTrades, result.InitialCapital)
-		equityCurves[i] = equityCurve
+	// Reused scratch buffers: the simulated trade order is applied through
+	// indices instead of copying/shuffling whole Trade structs per run.
+	// The RNG draws (Shuffle/Intn sequences) are identical to the copying
+	// implementation, so a given seed yields identical simulations.
+	nTrades := len(result.Trades)
+	var order []int
+	var pctScratch []float64
+	if nTrades > 0 {
+		order = make([]int, nTrades)
+		pctScratch = make([]float64, nTrades)
+	}
 
-		finalEquity := equityCurve[len(equityCurve)-1].Equity
+	for i := 0; i < simulations; i++ {
+		equityCurve, finalEquity, maxDD, sharpe := mc.runOneSimulation(result.Trades, order, pctScratch, result.InitialCapital)
+		equityCurves[i] = equityCurve
 		finalEquities[i] = finalEquity
+		maxDrawdowns[i] = maxDD
+		sharpeRatios[i] = sharpe
 
 		if finalEquity.LT(result.InitialCapital) {
 			ruinCount++
 		}
-
-		maxDrawdowns[i] = mc.calculateMaxDrawdownFromCurve(equityCurve)
-		sharpeRatios[i] = mc.calculateSharpeFromTrades(simTrades)
 	}
 
-	percentiles := mc.computePercentiles(finalEquities, maxDrawdowns, sharpeRatios)
+	// Sort each aggregate once and share the sorted copies between the
+	// percentile computation (which previously re-sorted per key) and stats.
+	sortedFinal := sortedDecimals(finalEquities)
+	sortedMaxDD := sortedDecimals(maxDrawdowns)
+	sortedSharpe := sortedDecimals(sharpeRatios)
+
+	percentiles := mc.computePercentiles(sortedFinal, sortedMaxDD, sortedSharpe)
 
 	return &MCSimulationResult{
 		SimulatedEquityCurves:          equityCurves,
-		FinalEquityStats:               computeStats(finalEquities),
-		MaxDrawdownStats:               computeStats(maxDrawdowns),
-		SharpeStats:                    computeStats(sharpeRatios),
+		FinalEquityStats:               computeStatsFromSorted(finalEquities, sortedFinal),
+		MaxDrawdownStats:               computeStatsFromSorted(maxDrawdowns, sortedMaxDD),
+		SharpeStats:                    computeStatsFromSorted(sharpeRatios, sortedSharpe),
 		BelowInitialCapitalProbability: float64(ruinCount) / float64(simulations),
 		Percentiles:                    percentiles,
 	}, nil
+}
+
+// runOneSimulation executes a single Monte Carlo path through order (filled
+// by fillSimulationOrder) without materializing a simulated []Trade copy.
+// Max drawdown and Sharpe statistics are accumulated in the same arithmetic
+// order as calculateMaxDrawdownFromCurve/calculateSharpeFromTrades.
+func (mc *MonteCarloSimulator) runOneSimulation(trades []Trade, order []int, pctScratch []float64, initialCapital decimal.Decimal) ([]metrics.EquityPoint, decimal.Decimal, decimal.Decimal, decimal.Decimal) {
+	if len(trades) == 0 {
+		curve := []metrics.EquityPoint{
+			{Equity: initialCapital, Drawdown: decimal.ZERO, DrawdownPct: decimal.ZERO},
+		}
+		return curve, initialCapital, decimal.ZERO, decimal.ZERO
+	}
+
+	m := mc.fillSimulationOrder(trades, order)
+	curve := make([]metrics.EquityPoint, m)
+	pcts := pctScratch[:m]
+
+	equity := initialCapital
+	peak := initialCapital
+	maxDD := decimal.ZERO
+	pctSum := 0.0
+
+	for k := 0; k < m; k++ {
+		trade := trades[order[k]]
+		pcts[k] = trade.ProfitPercent.Float()
+		pctSum += pcts[k]
+
+		equity = equity.Add(trade.Profit)
+		if equity.GT(peak) {
+			peak = equity
+		}
+		drawdown := peak.Sub(equity)
+		if drawdown.GT(maxDD) {
+			maxDD = drawdown
+		}
+		var drawdownPct decimal.Decimal
+		if !peak.IsZero() {
+			drawdownPct = drawdown.Div(peak)
+		}
+		curve[k] = metrics.EquityPoint{
+			Equity:      equity,
+			Drawdown:    drawdown,
+			DrawdownPct: drawdownPct,
+		}
+	}
+
+	return curve, equity, maxDD, sharpeFromFloatPercents(pcts, pctSum)
+}
+
+// fillSimulationOrder fills order[0:m] with indices into trades in simulated
+// order and returns m. It consumes RNG draws in exactly the same sequence
+// (and count) as the former per-simulation []Trade materialization.
+func (mc *MonteCarloSimulator) fillSimulationOrder(trades []Trade, order []int) int {
+	n := len(trades)
+	switch mc.config.Method {
+	case MCMethodBootstrap:
+		for i := 0; i < n; i++ {
+			order[i] = mc.rng.Intn(n)
+		}
+		return n
+	case MCMethodRandomStart:
+		start := mc.rng.Intn(n)
+		end := start + 1 + mc.rng.Intn(n-start)
+		for i := start; i < end; i++ {
+			order[i-start] = i
+		}
+		return end - start
+	default: // MCMethodTradeShuffle and unknown methods
+		for i := 0; i < n; i++ {
+			order[i] = i
+		}
+		mc.rng.Shuffle(n, func(i, j int) {
+			order[i], order[j] = order[j], order[i]
+		})
+		return n
+	}
+}
+
+// sharpeFromFloatPercents replicates calculateSharpeFromTrades arithmetic on
+// pre-extracted ProfitPercent floats (identical summation order).
+func sharpeFromFloatPercents(pcts []float64, sum float64) decimal.Decimal {
+	if len(pcts) < 2 {
+		return decimal.ZERO
+	}
+	mean := sum / float64(len(pcts))
+
+	variance := 0.0
+	for _, pct := range pcts {
+		diff := pct - mean
+		variance += diff * diff
+	}
+	stdDev := math.Sqrt(variance / float64(len(pcts)-1))
+	if stdDev == 0 {
+		return decimal.ZERO
+	}
+
+	return decimal.New(mean / stdDev)
 }
 
 func (mc *MonteCarloSimulator) generateSimulatedTrades(trades []Trade) []Trade {
@@ -236,19 +348,21 @@ func (mc *MonteCarloSimulator) calculateSharpeFromTrades(trades []Trade) decimal
 	return decimal.New(mean / stdDev)
 }
 
-func (mc *MonteCarloSimulator) computePercentiles(finalEquities, maxDrawdowns, sharpeRatios []decimal.Decimal) map[string]map[float64]decimal.Decimal {
+// computePercentiles expects each input already sorted ascending (see
+// sortedDecimals); this avoids re-sorting the same slices per percentile key.
+func (mc *MonteCarloSimulator) computePercentiles(sortedFinal, sortedMaxDD, sortedSharpe []decimal.Decimal) map[string]map[float64]decimal.Decimal {
 	result := map[string]map[float64]decimal.Decimal{
-		"final_equity": make(map[float64]decimal.Decimal),
-		"max_drawdown": make(map[float64]decimal.Decimal),
-		"sharpe_ratio": make(map[float64]decimal.Decimal),
+		"final_equity": make(map[float64]decimal.Decimal, 7),
+		"max_drawdown": make(map[float64]decimal.Decimal, 7),
+		"sharpe_ratio": make(map[float64]decimal.Decimal, 7),
 	}
 
 	// Standard quintiles
 	percentileKeys := []float64{0.05, 0.25, 0.50, 0.75, 0.95}
 	for _, p := range percentileKeys {
-		result["final_equity"][p] = percentile(finalEquities, p)
-		result["max_drawdown"][p] = percentile(maxDrawdowns, p)
-		result["sharpe_ratio"][p] = percentile(sharpeRatios, p)
+		result["final_equity"][p] = percentileFromSorted(sortedFinal, p)
+		result["max_drawdown"][p] = percentileFromSorted(sortedMaxDD, p)
+		result["sharpe_ratio"][p] = percentileFromSorted(sortedSharpe, p)
 	}
 
 	// Confidence interval bounds derived from config.ConfidenceLevel
@@ -256,27 +370,48 @@ func (mc *MonteCarloSimulator) computePercentiles(finalEquities, maxDrawdowns, s
 	if cl > 0 && cl < 1 {
 		lower := (1 - cl) / 2
 		upper := 1 - lower
-		result["final_equity"][lower] = percentile(finalEquities, lower)
-		result["final_equity"][upper] = percentile(finalEquities, upper)
-		result["max_drawdown"][lower] = percentile(maxDrawdowns, lower)
-		result["max_drawdown"][upper] = percentile(maxDrawdowns, upper)
-		result["sharpe_ratio"][lower] = percentile(sharpeRatios, lower)
-		result["sharpe_ratio"][upper] = percentile(sharpeRatios, upper)
+		result["final_equity"][lower] = percentileFromSorted(sortedFinal, lower)
+		result["final_equity"][upper] = percentileFromSorted(sortedFinal, upper)
+		result["max_drawdown"][lower] = percentileFromSorted(sortedMaxDD, lower)
+		result["max_drawdown"][upper] = percentileFromSorted(sortedMaxDD, upper)
+		result["sharpe_ratio"][lower] = percentileFromSorted(sortedSharpe, lower)
+		result["sharpe_ratio"][upper] = percentileFromSorted(sortedSharpe, upper)
 	}
 
 	return result
+}
+
+// sortedDecimals returns a copy of values sorted ascending by Float() value.
+func sortedDecimals(values []decimal.Decimal) []decimal.Decimal {
+	sorted := make([]decimal.Decimal, len(values))
+	copy(sorted, values)
+	slices.SortFunc(sorted, func(a, b decimal.Decimal) int {
+		fa, fb := a.Float(), b.Float()
+		switch {
+		case fa < fb:
+			return -1
+		case fb < fa:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return sorted
 }
 
 func computeStats(values []decimal.Decimal) MCStats {
 	if len(values) == 0 {
 		return MCStats{}
 	}
+	return computeStatsFromSorted(values, sortedDecimals(values))
+}
 
-	sorted := make([]decimal.Decimal, len(values))
-	copy(sorted, values)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Float() < sorted[j].Float()
-	})
+// computeStatsFromSorted computes stats over values (summation order follows
+// values exactly, as before) using sorted for min/max/median.
+func computeStatsFromSorted(values, sorted []decimal.Decimal) MCStats {
+	if len(values) == 0 {
+		return MCStats{}
+	}
 
 	min := sorted[0]
 	max := sorted[len(sorted)-1]
@@ -286,6 +421,7 @@ func computeStats(values []decimal.Decimal) MCStats {
 		sum += v.Float()
 	}
 	mean := decimal.New(sum / float64(len(values)))
+	meanF := mean.Float()
 
 	median := sorted[len(sorted)/2]
 	if len(sorted)%2 == 0 {
@@ -296,7 +432,7 @@ func computeStats(values []decimal.Decimal) MCStats {
 
 	var variance float64
 	for _, v := range values {
-		diff := v.Float() - mean.Float()
+		diff := v.Float() - meanF
 		variance += diff * diff
 	}
 	// Use sample standard deviation (divide by n-1) for consistency with calculateSharpeFromTrades.
@@ -318,11 +454,13 @@ func percentile(values []decimal.Decimal, p float64) decimal.Decimal {
 	if len(values) == 0 {
 		return decimal.ZERO
 	}
-	sorted := make([]decimal.Decimal, len(values))
-	copy(sorted, values)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Float() < sorted[j].Float()
-	})
+	return percentileFromSorted(sortedDecimals(values), p)
+}
+
+func percentileFromSorted(sorted []decimal.Decimal, p float64) decimal.Decimal {
+	if len(sorted) == 0 {
+		return decimal.ZERO
+	}
 
 	index := p * float64(len(sorted)-1)
 	lower := int(math.Floor(index))

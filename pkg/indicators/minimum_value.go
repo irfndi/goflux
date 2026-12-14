@@ -1,38 +1,21 @@
 package indicators
 
 import (
+	"math"
+
 	"github.com/irfndi/goflux/pkg/decimal"
-	"github.com/irfndi/goflux/pkg/math"
 )
 
 // NewMinimumValueIndicator returns a derivative Indicator which returns the minimum value
 // present in a given window. Use a window value of -1 to include all values in the
 // underlying indicator.
 func NewMinimumValueIndicator(ind Indicator, window int) Indicator {
-	return minimumValueIndicator{
+	return &minimumValueIndicator{
 		indicator: ind,
 		window:    window,
+		ext:       newSlidingExtremum(false, window),
+		initVal:   decimal.New(math.Inf(1)),
 	}
 }
 
-type minimumValueIndicator struct {
-	indicator Indicator
-	window    int
-}
-
-func (mvi minimumValueIndicator) Calculate(index int) decimal.Decimal {
-	minValue := decimal.NewFromString("Inf")
-	start := 0
-	if mvi.window > 0 {
-		start = math.Max(index-mvi.window+1, 0)
-	}
-
-	for i := start; i <= index; i++ {
-		value := mvi.indicator.Calculate(i)
-		if value.LT(minValue) {
-			minValue = value
-		}
-	}
-
-	return minValue
-}
+type minimumValueIndicator = slidingExtremumIndicator
