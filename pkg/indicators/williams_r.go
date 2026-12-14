@@ -1,8 +1,6 @@
 package indicators
 
 import (
-	"sync"
-
 	"github.com/irfndi/goflux/pkg/decimal"
 	"github.com/irfndi/goflux/pkg/series"
 )
@@ -18,10 +16,6 @@ type williamsRIndicator struct {
 	// Deque-based donchian extremes, used when window >= 1.
 	highestHigh Indicator
 	lowestLow   Indicator
-
-	mu          sync.Mutex
-	servedIndex int
-	servedValid bool
 }
 
 func NewWilliamsRIndicator(s *series.TimeSeries, window int) Indicator {
@@ -45,34 +39,6 @@ func (wi *williamsRIndicator) Calculate(index int) decimal.Decimal {
 	}
 
 	if wi.highestHigh != nil && wi.lowestLow != nil {
-		wi.mu.Lock()
-		defer wi.mu.Unlock()
-
-		// Cold single-shot query: answer from one locked range scan
-		// instead of building deque state for a single answer. A
-		// sequential continuation falls through to the deque path.
-		if donchianCold(wi.highestHigh) && donchianCold(wi.lowestLow) {
-			continuation := wi.servedValid && index == wi.servedIndex+1
-			if !continuation && wi.window <= 64 {
-				if hh, ll, ok := wi.series.HighLowRange(index+1, wi.window, 64); ok {
-					// Match HighLowClose semantics: a missing final
-					// candle makes the whole query ZERO.
-					closeCandle := wi.series.GetCandle(index)
-					if closeCandle == nil {
-						return decimal.ZERO
-					}
-					wi.servedIndex = index
-					wi.servedValid = true
-					rangeVal := hh.Sub(ll)
-					if rangeVal.Zero() {
-						return decimal.ZERO
-					}
-					return hh.Sub(closeCandle.ClosePrice).Div(rangeVal).Mul(decimal.New(-100))
-				}
-			}
-		}
-		wi.servedValid = false
-
 		highestHigh := wi.highestHigh.Calculate(index)
 		lowestLow := wi.lowestLow.Calculate(index)
 		closePrice := wi.close.Calculate(index)

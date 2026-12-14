@@ -33,31 +33,6 @@ type ichimokuIndicator struct {
 	spanBHigh, spanBLow   Indicator
 
 	mu sync.Mutex
-
-	// served[slot] records the last index answered via the cold
-	// single-shot path per period pair (0=tenkan, 1=kijun, 2=spanB), so a
-	// sequential continuation switches to the deque path instead of
-	// rescanning the range on every bar.
-	served [3]ichimokuServed
-}
-
-type ichimokuServed struct {
-	index int
-	valid bool
-}
-
-// donchianCold reports whether a donchian band indicator has not yet
-// computed any value (its deque holds no state). Callers must hold the
-// owning composite indicator's mutex; the band instances are private to
-// the composite, so this peek cannot race with external calls.
-func donchianCold(ind Indicator) bool {
-	switch d := ind.(type) {
-	case *donchianUpperBand:
-		return !d.has
-	case *donchianLowerBand:
-		return !d.has
-	}
-	return false
 }
 
 func NewIchimokuIndicator(s *series.TimeSeries) IchimokuIndicator {
@@ -158,35 +133,13 @@ func (i *ichimokuIndicator) calculateHighestHighLowestLow(index int, period int)
 
 	high, low := i.pairFor(slot)
 	if high == nil || low == nil {
-		// Pair not created yet (lazy): a one-off query is answered by a
-		// single locked range scan; a sequential continuation creates
-		// the pair and warms its deques with one rebuild.
-		continuation := i.served[slot].valid && index == i.served[slot].index+1
-		if !continuation {
-			if hh, ll, ok := i.series.HighLowRange(index+1, period, 64); ok {
-				i.served[slot] = ichimokuServed{index: index, valid: true}
-				return hh.Add(ll).Div(decimal.New(2))
-			}
-		}
 		high = NewDonchianUpperBandIndicator(i.series, period)
 		low = NewDonchianLowerBandIndicator(i.series, period)
 		i.setPair(slot, high, low)
-		i.served[slot].valid = false
-		return high.Calculate(index).Add(low.Calculate(index)).Div(decimal.New(2))
 	}
-
-	// Pair exists but may still be cold (created by literal construction
-	// in tests): same single-shot treatment.
-	if donchianCold(high) && donchianCold(low) {
-		continuation := i.served[slot].valid && index == i.served[slot].index+1
-		if !continuation {
-			if hh, ll, ok := i.series.HighLowRange(index+1, period, 64); ok {
-				i.served[slot] = ichimokuServed{index: index, valid: true}
-				return hh.Add(ll).Div(decimal.New(2))
-			}
-		}
-	}
-	i.served[slot].valid = false
+	// The donchian bands answer cold single-shot queries via one locked
+	// range scan and warm their deques on sequential continuation, so
+	// both access patterns stay fast through this delegation.
 	return high.Calculate(index).Add(low.Calculate(index)).Div(decimal.New(2))
 }
 

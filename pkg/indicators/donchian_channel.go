@@ -15,11 +15,13 @@ type donchianUpperBand struct {
 	series *series.TimeSeries
 	window int
 
-	mu        sync.Mutex
-	ext       slidingExtremum
-	lastIndex int
-	has       bool
-	lastValue decimal.Decimal
+	mu          sync.Mutex
+	ext         slidingExtremum
+	lastIndex   int
+	has         bool
+	lastValue   decimal.Decimal
+	servedIndex int
+	servedValid bool
 }
 
 // NewDonchianUpperBandIndicator returns the Donchian Channel upper band.
@@ -53,7 +55,25 @@ func (d *donchianUpperBand) Calculate(index int) decimal.Decimal {
 	if d.ext.window != d.window {
 		d.ext = newSlidingExtremum(true, d.window)
 		d.has = false
+		d.servedValid = false
 	}
+
+	// Cold single-shot query on a fresh instance: answer via one locked
+	// range scan without building deque state. A sequential continuation
+	// (next index right after a cold answer) falls through to the deque
+	// rebuild below, which warms up and then stays O(1) per bar.
+	if !d.has {
+		continuation := d.servedValid && index == d.servedIndex+1
+		if !continuation {
+			if highest, _, _, ok := d.series.HighLowClose(index-d.window+1, index+1); ok {
+				d.servedIndex = index
+				d.servedValid = true
+				return highest
+			}
+			return decimal.ZERO
+		}
+	}
+	d.servedValid = false
 
 	switch {
 	case d.has && index == d.lastIndex+1:
@@ -94,11 +114,13 @@ type donchianLowerBand struct {
 	series *series.TimeSeries
 	window int
 
-	mu        sync.Mutex
-	ext       slidingExtremum
-	lastIndex int
-	has       bool
-	lastValue decimal.Decimal
+	mu          sync.Mutex
+	ext         slidingExtremum
+	lastIndex   int
+	has         bool
+	lastValue   decimal.Decimal
+	servedIndex int
+	servedValid bool
 }
 
 // NewDonchianLowerBandIndicator returns the Donchian Channel lower band.
@@ -132,7 +154,21 @@ func (d *donchianLowerBand) Calculate(index int) decimal.Decimal {
 	if d.ext.window != d.window {
 		d.ext = newSlidingExtremum(false, d.window)
 		d.has = false
+		d.servedValid = false
 	}
+
+	if !d.has {
+		continuation := d.servedValid && index == d.servedIndex+1
+		if !continuation {
+			if _, lowest, _, ok := d.series.HighLowClose(index-d.window+1, index+1); ok {
+				d.servedIndex = index
+				d.servedValid = true
+				return lowest
+			}
+			return decimal.ZERO
+		}
+	}
+	d.servedValid = false
 
 	switch {
 	case d.has && index == d.lastIndex+1:
