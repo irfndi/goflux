@@ -111,11 +111,6 @@ func rfc3339InvalidCorpus() []string {
 		"2023-01-01T23:60:00Z",
 		"2023-01-01T23:59:60Z",
 		"2023-01-01T23:59:99Z",
-		"2023-01-01T00:00:00+24:61",
-		"2023-01-01T00:00:00+25:00",
-		"2023-01-01T00:00:00+99:00",
-		"2023-01-01T00:00:00+99:99",
-		"2023-01-01T00:00:00+00:61",
 		"2023-01-01T00:00:00+0700",
 		"2023-01-01T00:00:00+07",
 		"2023-01-01T00:00:00+7:00",
@@ -142,6 +137,23 @@ func rfc3339InvalidCorpus() []string {
 	}
 }
 
+// rfc3339VersionDependentOffsets are accepted by time.Parse's generic
+// fallback on Go <= 1.22 (no zone-offset range validation) and rejected
+// since Go 1.23 (hr > 24 / mm > 60 are range errors). The fast parser
+// delegates all of them (hr > 23 or mm > 59), so loader behavior matches
+// the running stdlib on every version; assert agreement, not validity.
+func rfc3339VersionDependentOffsets() []string {
+	return []string{
+		"2023-01-01T00:00:00+24:61",
+		"2023-01-01T00:00:00+25:00",
+		"2023-01-01T00:00:00+99:00",
+		"2023-01-01T00:00:00+99:99",
+		"2023-01-01T00:00:00+00:61",
+		"2023-01-01T00:00:00-24:61",
+		"2023-01-01T00:00:00-99:00",
+	}
+}
+
 func TestParseRFC3339FastEquivalenceCurated(t *testing.T) {
 	for _, s := range rfc3339Corpus() {
 		want, wantErr := time.Parse(time.RFC3339, s)
@@ -164,6 +176,20 @@ func TestParseRFC3339FastEquivalenceCurated(t *testing.T) {
 		}
 		if _, err := parseViaLoaderPath(s); err == nil {
 			t.Errorf("%q: loader path accepted invalid input", s)
+		}
+	}
+	for _, s := range rfc3339VersionDependentOffsets() {
+		if ft, ok := parseRFC3339Fast(s); ok {
+			t.Errorf("%q: fast path handled out-of-range offset as %v; expected delegation", s, ft)
+		}
+		want, wantErr := time.Parse(time.RFC3339, s)
+		got, gotErr := parseViaLoaderPath(s)
+		if (wantErr == nil) != (gotErr == nil) {
+			t.Errorf("%q: version-dependent offset validity mismatch stdlibErr=%v loaderErr=%v", s, wantErr, gotErr)
+			continue
+		}
+		if wantErr == nil {
+			assertSameInstant(t, s, got, want)
 		}
 	}
 }
