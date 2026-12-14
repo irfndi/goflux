@@ -180,8 +180,19 @@ func TestParseRFC3339FastHandledSubset(t *testing.T) {
 		"0000-02-29T00:00:00Z",
 	}
 	for _, s := range handled {
-		if _, ok := parseRFC3339Fast(s); !ok {
-			t.Errorf("%q: expected fast path to handle", s)
+		if _, ok := parseRFC3339Fast(s); ok {
+			continue
+		}
+		// Delegation is correct iff the suffix offset matches the local
+		// offset at this instant (the local-match case always delegates).
+		want, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatalf("handled candidate %q does not parse: %v", s, err)
+		}
+		_, wantOff := want.Zone()
+		_, localOff := want.In(time.Local).Zone()
+		if wantOff != localOff {
+			t.Errorf("%q: expected fast path to handle (offset %d != local %d)", s, wantOff, localOff)
 		}
 	}
 	// Generic-only forms must delegate rather than be mishandled.
@@ -311,7 +322,16 @@ func TestParseRFC3339FastYearSweep(t *testing.T) {
 				}
 				got, ok := parseRFC3339Fast(s)
 				if !ok {
-					t.Fatalf("sweep %q: fast path rejected", s)
+					// Offsets matching time.Local at the instant
+					// delegate to time.Parse (stdlib local-match
+					// behavior differs across Go versions); the
+					// loader path must still produce the stdlib result.
+					viaLoader, err := parseViaLoaderPath(s)
+					if err != nil {
+						t.Fatalf("sweep %q: fast path rejected and loader path errored: %v", s, err)
+					}
+					assertSameInstant(t, s, viaLoader, want)
+					continue
 				}
 				assertSameInstant(t, s, got, want)
 			}
@@ -321,8 +341,10 @@ func TestParseRFC3339FastYearSweep(t *testing.T) {
 
 func TestParseRFC3339FastLocalZoneMatch(t *testing.T) {
 	// When the numeric offset equals time.Local's offset at the
-	// instant, time.Parse returns a time in time.Local. The fast
-	// path must reproduce that (Location identity included).
+	// instant, stdlib local-match behavior differs across Go versions
+	// (unnamed fixed zone pre-1.23, time.Local from 1.23). The fast
+	// path delegates that case to time.Parse; the loader path must
+	// reproduce whatever the running stdlib returns.
 	base := time.Date(2023, 6, 15, 12, 34, 56, 0, time.Local)
 	_, off := base.Zone()
 	if off%60 != 0 {
@@ -340,9 +362,12 @@ func TestParseRFC3339FastLocalZoneMatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse %q: %v", s, err)
 	}
-	got, ok := parseRFC3339Fast(s)
-	if !ok {
-		t.Fatalf("fast path did not handle %q", s)
+	if _, ok := parseRFC3339Fast(s); ok {
+		t.Fatalf("fast path handled local-match %q; expected delegation to time.Parse", s)
+	}
+	got, err := parseViaLoaderPath(s)
+	if err != nil {
+		t.Fatalf("loader path %q: %v", s, err)
 	}
 	assertSameInstant(t, s, got, want)
 	if want.Location() == time.Local && got.Location() != time.Local {

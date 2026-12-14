@@ -267,10 +267,9 @@ func parseCSVDecimal(label, value string, rowNumber int) (decimal.Decimal, error
 // allocating. It returns ok=false for anything outside that subset;
 // callers must fall back to time.Parse, which produces the canonical
 // result or error for those inputs (e.g. offset "+24:00", "+00:60",
-// single-digit hours, malformed strings). Replicating the local-zone
-// match is required for exact equivalence: like time.Parse, a numeric
-// offset that matches time.Local at the parsed instant yields a time
-// in time.Local, otherwise a fixed zone with an empty name.
+// single-digit hours, malformed strings, and any numeric offset that
+// matches time.Local at the parsed instant — stdlib's local-zone match
+// behavior changed in Go 1.23, so that case always delegates).
 func parseRFC3339Fast(s string) (time.Time, bool) {
 	if len(s) < len("2006-01-02T15:04:05Z") {
 		return time.Time{}, false
@@ -363,10 +362,14 @@ func parseRFC3339Fast(s string) (time.Time, bool) {
 		zoneOffset = -zoneOffset
 	}
 	t := time.Unix(unixSec-int64(zoneOffset), int64(nsec))
-	// t is already in time.Local (time.Unix semantics), matching
-	// time.Parse's local-zone check with a single lookup.
+	// t is already in time.Local (time.Unix semantics). When the parsed
+	// offset matches the local offset at this instant, delegate to
+	// time.Parse: Go versions differ on whether the result is Local or
+	// an unnamed fixed zone, and only the stdlib of the running version
+	// can match itself. Non-matching offsets behave identically across
+	// versions (unnamed fixed zone) and stay on the fast path.
 	if _, localOffset := t.Zone(); localOffset == zoneOffset {
-		return t, true
+		return time.Time{}, false
 	}
 	return t.In(fixedZoneForOffset(zoneOffset)), true
 }

@@ -63,20 +63,19 @@ func (d *donchianUpperBand) Calculate(index int) decimal.Decimal {
 		}
 		d.ext.push(index, candle.MaxPrice)
 	default:
+		// Direct rebuild from one locked snapshot instead of a
+		// GetCandle lock per candle in the window.
 		d.ext.reset()
-		indexCandleOK := false
-		for i := index - d.window + 1; i <= index; i++ {
-			candle := d.series.GetCandle(i)
+		start := index - d.window + 1
+		candles := d.series.CandleRange(start, index+1)
+		if len(candles) != d.window || candles[len(candles)-1] == nil {
+			return decimal.ZERO
+		}
+		for j, candle := range candles {
 			if candle == nil {
 				continue
 			}
-			if i == index {
-				indexCandleOK = true
-			}
-			d.ext.push(i, candle.MaxPrice)
-		}
-		if !indexCandleOK {
-			return decimal.ZERO
+			d.ext.push(start+j, candle.MaxPrice)
 		}
 	}
 
@@ -144,19 +143,16 @@ func (d *donchianLowerBand) Calculate(index int) decimal.Decimal {
 		d.ext.push(index, candle.MinPrice)
 	default:
 		d.ext.reset()
-		indexCandleOK := false
-		for i := index - d.window + 1; i <= index; i++ {
-			candle := d.series.GetCandle(i)
+		start := index - d.window + 1
+		candles := d.series.CandleRange(start, index+1)
+		if len(candles) != d.window || candles[len(candles)-1] == nil {
+			return decimal.ZERO
+		}
+		for j, candle := range candles {
 			if candle == nil {
 				continue
 			}
-			if i == index {
-				indexCandleOK = true
-			}
-			d.ext.push(i, candle.MinPrice)
-		}
-		if !indexCandleOK {
-			return decimal.ZERO
+			d.ext.push(start+j, candle.MinPrice)
 		}
 	}
 
