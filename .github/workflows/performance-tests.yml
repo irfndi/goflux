@@ -56,21 +56,26 @@ jobs:
         with:
           go-version: '1.27.5'
 
-      - name: Run current benchmarks
+      # The gate measures head and baseline itself, alternating between the two
+      # trees in one job on one runner: machine drift then lands on both sides
+      # instead of on one. It scores the suite-wide median ratio (plus a high
+      # bar for a single large regression) rather than "any benchmark over X",
+      # because on bit-identical sources the per-benchmark rule failed 10/10
+      # rounds while the suite median never moved past +25%. See scripts/perf_gate.py.
+      - name: Compare performance
         run: |
-          cd "$GITHUB_WORKSPACE"
-          go test -bench=. -benchmem -benchtime=100ms -count=3 ./pkg/indicators/... > current_results.txt
+          set +e
+          python3 scripts/perf_gate.py \
+            "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/baseline" \
+            --benchtime 300ms --count 3 --rounds 2 \
+            --threshold 0.25 --high-bar 1.50 > performance_comparison.txt
+          status=$?
+          cat performance_comparison.txt
+          exit $status
 
-      - name: Run baseline benchmarks
-        run: |
-          cd "$GITHUB_WORKSPACE/baseline"
-          go test -bench=. -benchmem -benchtime=100ms -count=3 ./pkg/indicators/... > "$GITHUB_WORKSPACE/baseline_results.txt"
-
-      - name: Compare results
-        run: |
-          python3 scripts/compare_benchmarks.py current_results.txt baseline_results.txt 0.25
-
-      - name: Fail on regression
-        # 0.25 = 25% threshold — shared runners have high variance; 0.1 produces frequent false positives
-        run: |
-          python3 scripts/check_regression.py current_results.txt baseline_results.txt 0.25
+      - name: Upload comparison
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance-comparison
+          path: performance_comparison.txt
