@@ -18,3 +18,7 @@ CLAUDE.md
 .dolt/
 *.db
 .beads-credential-key
+
+# Telemetry worker install artifacts (pnpm + wrangler local state)
+telemetry/worker/node_modules/
+telemetry/worker/.wrangler/
