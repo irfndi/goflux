@@ -1,11 +1,6 @@
 name: Deploy Telemetry Worker
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'telemetry/worker/**'
-      - '.github/workflows/deploy-telemetry.yml'
   workflow_dispatch:
 
 concurrency:
