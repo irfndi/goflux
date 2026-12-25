@@ -35,7 +35,7 @@ jobs:
       # 'void'` in core.c, reproduced under both Go 1.24 and 1.26.6).
       # v5.8.1 keeps the same `mode`/`run` inputs used below.
       - name: Run Go benchmarks
-        uses: CodSpeedHQ/action@v5.8.1
+        uses: CodSpeedHQ/action@v5.8.3
         with:
           mode: walltime
           run: go test -bench=. -benchtime=1s ./...
